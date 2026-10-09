@@ -41,6 +41,19 @@ if n != 1:
 path.write_text(text)
 PY
 
+# The profile config differs from the generic config shipped with the PKGBUILD.
+# Skip only this local config checksum; upstream source checksums remain verified.
+python - "$BUILD_ROOT/PKGBUILD" <<'PY'
+from pathlib import Path
+import re, sys
+path = Path(sys.argv[1])
+text = path.read_text()
+text, n = re.subn(r"(?m)^b2sums_x86_64=\\([^\\n]*\\)$", "b2sums_x86_64=('SKIP')", text, count=1)
+if n != 1:
+    raise SystemExit("Could not safely update the profile config checksum")
+path.write_text(text)
+PY
+
 # Ensure the config's local version matches this profile.
 python - "$BUILD_ROOT/config.x86_64" "$PROFILE" <<'PY'
 from pathlib import Path
