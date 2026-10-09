@@ -67,6 +67,26 @@ if n != 1:
 path.write_text(text)
 PY
 
+# Harden freed memory and reduce kernel memory/debug interfaces exposed to userspace.
+python - "$BUILD_ROOT/config.x86_64" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+changes = {
+    "CONFIG_PROC_KCORE=y": "# CONFIG_PROC_KCORE is not set",
+    "# CONFIG_INIT_ON_FREE_DEFAULT_ON is not set": "CONFIG_INIT_ON_FREE_DEFAULT_ON=y",
+    "# CONFIG_ZERO_CALL_USED_REGS is not set": "CONFIG_ZERO_CALL_USED_REGS=used-gpr",
+    "CONFIG_DEBUG_FS_ALLOW_ALL=y": "# CONFIG_DEBUG_FS_ALLOW_ALL is not set",
+    "# CONFIG_DEBUG_FS_ALLOW_NONE is not set": "CONFIG_DEBUG_FS_ALLOW_NONE=y",
+}
+for old, new in changes.items():
+    if old not in text:
+        raise SystemExit(f"Expected privacy config setting not found: {old}")
+    text = text.replace(old, new, 1)
+path.write_text(text)
+PY
+
 echo "Building linux-mulios-$PROFILE..."
 cd "$BUILD_ROOT"
 makepkg -s --noconfirm
