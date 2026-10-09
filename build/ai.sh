@@ -67,6 +67,26 @@ if n != 1:
 path.write_text(text)
 PY
 
+# Tune shared-memory and tmpfs huge-page defaults for AI model workloads.
+python - "$BUILD_ROOT/config.x86_64" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+changes = {
+    "# CONFIG_TRANSPARENT_HUGEPAGE_SHMEM_HUGE_ALWAYS is not set": "CONFIG_TRANSPARENT_HUGEPAGE_SHMEM_HUGE_ALWAYS=y",
+    "CONFIG_TRANSPARENT_HUGEPAGE_SHMEM_HUGE_ADVISE=y": "# CONFIG_TRANSPARENT_HUGEPAGE_SHMEM_HUGE_ADVISE is not set",
+    "# CONFIG_TRANSPARENT_HUGEPAGE_TMPFS_HUGE_ALWAYS is not set": "CONFIG_TRANSPARENT_HUGEPAGE_TMPFS_HUGE_ALWAYS=y",
+    "CONFIG_TRANSPARENT_HUGEPAGE_TMPFS_HUGE_ADVISE=y": "# CONFIG_TRANSPARENT_HUGEPAGE_TMPFS_HUGE_ADVISE is not set",
+    "# CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP_DEFAULT_ON is not set": "CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP_DEFAULT_ON=y",
+}
+for old, new in changes.items():
+    if old not in text:
+        raise SystemExit(f"Expected AI config setting not found: {old}")
+    text = text.replace(old, new, 1)
+path.write_text(text)
+PY
+
 echo "Building linux-mulios-$PROFILE..."
 cd "$BUILD_ROOT"
 makepkg -s --noconfirm
