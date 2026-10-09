@@ -1,0 +1,168 @@
+# MuliOS Kernel
+
+MuliOS Kernel provides profile-specific Linux kernel configurations and Arch Linux package build scripts for MuliOS. The goal is to offer different kernel configuration starting points for different workloads while retaining a common upstream-based kernel source.
+
+**Platform:** x86_64  
+**Packaging:** Arch Linux `PKGBUILD` / `makepkg`  
+**Kernel base:** Linux with Arch Linux packaging and patch integration
+
+## Kernel profiles
+
+| Profile | Intended use | Configuration focus |
+| --- | --- | --- |
+| **Generic** | Everyday desktop use and broad compatibility | Balanced defaults and general hardware support |
+| **Game** | Gaming and latency-sensitive desktop workloads | Disables selected tracing and debugging instrumentation; this is not a guarantee of lower latency |
+| **Code** | Software development and debugging | Enables kernel debug information for diagnostics |
+| **AI** | AI and compute-oriented workloads | Compute-oriented configuration while retaining broad platform support |
+| **Study** | Study, browsing, and everyday productivity | Balanced interactive and power-aware settings |
+| **Privacy** | Systems prioritizing kernel hardening | Enables selected kernel hardening options; userspace privacy requires separate configuration |
+| **Server** | Server workloads | Server-oriented configuration, including a lower scheduler tick rate |
+
+Profiles are configuration starting points, not performance guarantees. Actual results depend on hardware, drivers, workload, userspace configuration, and kernel version.
+
+## Repository layout
+
+```text
+.
+├── PKGBUILD                 # Generic kernel package recipe
+├── PKGBUILD.game            # Game profile package recipe
+├── config.x86_64            # Base x86_64 kernel configuration
+├── build/
+│   ├── README.md             # Profile build notes
+│   ├── generic.sh            # Build Generic profile
+│   ├── game.sh               # Build Game profile
+│   ├── code.sh               # Build Code profile
+│   ├── ai.sh                 # Build AI profile
+│   ├── study.sh              # Build Study profile
+│   ├── privacy.sh            # Build Privacy profile
+│   ├── server.sh             # Build Server profile
+│   └── configs/
+│       ├── generic.config
+│       ├── game.config
+│       ├── code.config
+│       ├── ai.config
+│       ├── study.config
+│       ├── privacy.config
+│       └── server.config
+└── LICENSE
+```
+
+The profile configuration files are full kernel configurations derived from the repository's base configuration. The kernel's `make olddefconfig` step may normalize options that are unavailable or renamed in the selected kernel source.
+
+## Requirements
+
+Build on a supported Arch Linux x86_64 environment. Install the build tools and dependencies required by the package recipe. At minimum, you will need Git and the Arch packaging toolchain, including `base-devel`; the PKGBUILD declares the kernel's additional build dependencies.
+
+Do not run `makepkg` or the profile build scripts as root. Use a regular build user with write access to the checkout and output directories.
+
+## Getting the source
+
+```bash
+git clone https://github.com/MuliOS-dev/kernel.git
+cd kernel
+```
+
+To update an existing checkout, first check for local modifications:
+
+```bash
+git status --short
+```
+
+If you have uncommitted work, commit it or stash it before pulling. For example, to temporarily save tracked and untracked changes:
+
+```bash
+git stash push -u -m "work before kernel update"
+git pull --ff-only origin main
+```
+
+Restore the saved changes later with:
+
+```bash
+git stash pop
+```
+
+Review any conflicts before continuing. Do not discard local changes unless you are certain they are no longer needed.
+
+## Building a profile
+
+From the repository root, run the script for the profile you want:
+
+```bash
+./build/generic.sh
+./build/game.sh
+./build/code.sh
+./build/ai.sh
+./build/study.sh
+./build/privacy.sh
+./build/server.sh
+```
+
+Build one profile at a time. Each script prepares an isolated working directory, selects the profile configuration, adjusts the package metadata/configuration, and invokes `makepkg`. Generated packages are placed under:
+
+```text
+build/out/<profile>/
+```
+
+For example, Generic profile packages are emitted under `build/out/generic/`. The precise package names and versions are determined by the PKGBUILD and profile script.
+
+Builds download and compile a full Linux kernel and can take substantial time, disk space, and memory. Keep the build environment up to date and ensure sufficient free storage before starting.
+
+## Privacy profile hardening
+
+The Privacy profile currently requests the following kernel options:
+
+- `CONFIG_INIT_ON_FREE_DEFAULT_ON=y`: initialize freed memory by default.
+- `CONFIG_ZERO_CALL_USED_REGS=used-gpr`: clear used general-purpose registers on supported function returns.
+- `CONFIG_PROC_KCORE` disabled: do not expose the kernel core image through `/proc/kcore`.
+- `CONFIG_DEBUG_FS_ALLOW_ALL` disabled and `CONFIG_DEBUG_FS_ALLOW_NONE=y`: restrict debugfs exposure according to the selected kernel's implementation.
+
+Kernel Kconfig may normalize or reject options that are not available in the selected source tree. Inspect the final build configuration and verify the behavior on a booted test system before distributing a kernel. These options do not replace userspace security controls or a broader privacy review.
+
+## Hardware and drivers
+
+The kernel configurations enable a range of standard Linux hardware and graphics driver options, including modular support for Nouveau and AMD GPU drivers where configured. This does **not** guarantee support for every GPU, firmware combination, proprietary NVIDIA driver, or external kernel module.
+
+Check the final kernel configuration, install required firmware, and test the target hardware. Before replacing a working kernel, keep a known-good kernel and a recovery path available.
+
+## Testing checklist
+
+Before using a profile as a daily driver or distributing packages, test at least:
+
+- Successful package build and package installation
+- Boot and initramfs generation
+- Storage, networking, audio, and graphics
+- Suspend/resume and power management on laptops
+- GPU acceleration and any proprietary or out-of-tree modules you require
+- The workloads the profile is intended to support
+- Recovery by booting a known-good kernel
+
+No benchmark or hardware compatibility result should be assumed from the profile name alone.
+
+## Troubleshooting
+
+### A pull fails because local changes exist
+
+Git may refuse to pull when the working tree has unstaged changes. Start with:
+
+```bash
+git status --short
+git diff
+```
+
+Commit changes you want to keep, or stash them before pulling. Avoid `git reset --hard` unless you intentionally want to discard local work.
+
+### A build fails during dependency installation
+
+Run the script as a regular user on Arch Linux and review the missing package or dependency reported by `makepkg`. The PKGBUILD is the source of truth for the declared build dependencies.
+
+### A configuration option does not appear in the final build
+
+The kernel's `make olddefconfig` can normalize configuration symbols. Review the build log and resulting `.config` to confirm which options survived. Do not assume an option is active merely because it appears in a profile source file.
+
+## Contributing
+
+Changes to kernel configuration should explain the intended workload or security outcome and identify the relevant Kconfig symbols. When practical, include build logs and hardware/workload test results. Keep profile claims measurable and avoid describing an option as a performance or security improvement without validation.
+
+## Licensing
+
+This repository contains Linux kernel sources or packaging material with their applicable upstream licensing terms. Review the repository's license files and the license notices associated with the relevant source files before redistribution.
