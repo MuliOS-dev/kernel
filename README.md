@@ -11,7 +11,7 @@ MuliOS Kernel provides profile-specific Linux kernel configurations and Arch Lin
 | Profile | Intended use | Configuration focus |
 | --- | --- | --- |
 | **Generic** | Everyday desktop use and broad compatibility | Balanced defaults and general hardware support |
-| **Game** | Gaming and latency-sensitive desktop workloads | Disables selected tracing and debugging instrumentation; this is not a guarantee of lower latency |
+| **Game** | Gaming and latency-sensitive desktop workloads | Disables selected tracing and debugging instrumentation |
 | **Code** | Software development and debugging | Enables kernel debug information for diagnostics |
 | **AI** | AI and compute-oriented workloads | Compute-oriented configuration while retaining broad platform support |
 | **Study** | Study, browsing, and everyday productivity | Balanced interactive and power-aware settings |
