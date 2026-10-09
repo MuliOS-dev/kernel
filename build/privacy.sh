@@ -67,23 +67,25 @@ if n != 1:
 path.write_text(text)
 PY
 
-# Harden freed memory and reduce kernel memory/debug interfaces exposed to userspace.
+# Enforce privacy hardening settings even when the profile config already has them.
 python - "$BUILD_ROOT/config.x86_64" <<'PY'
 from pathlib import Path
-import sys
+import re, sys
+
 path = Path(sys.argv[1])
 text = path.read_text()
-changes = {
-    "CONFIG_PROC_KCORE=y": "# CONFIG_PROC_KCORE is not set",
-    "# CONFIG_INIT_ON_FREE_DEFAULT_ON is not set": "CONFIG_INIT_ON_FREE_DEFAULT_ON=y",
-    "# CONFIG_ZERO_CALL_USED_REGS is not set": "CONFIG_ZERO_CALL_USED_REGS=used-gpr",
-    "CONFIG_DEBUG_FS_ALLOW_ALL=y": "# CONFIG_DEBUG_FS_ALLOW_ALL is not set",
-    "# CONFIG_DEBUG_FS_ALLOW_NONE is not set": "CONFIG_DEBUG_FS_ALLOW_NONE=y",
+settings = {
+    "CONFIG_PROC_KCORE": "# CONFIG_PROC_KCORE is not set",
+    "CONFIG_INIT_ON_FREE_DEFAULT_ON": "CONFIG_INIT_ON_FREE_DEFAULT_ON=y",
+    "CONFIG_ZERO_CALL_USED_REGS": "CONFIG_ZERO_CALL_USED_REGS=used-gpr",
+    "CONFIG_DEBUG_FS_ALLOW_ALL": "# CONFIG_DEBUG_FS_ALLOW_ALL is not set",
+    "CONFIG_DEBUG_FS_ALLOW_NONE": "CONFIG_DEBUG_FS_ALLOW_NONE=y",
 }
-for old, new in changes.items():
-    if old not in text:
-        raise SystemExit(f"Expected privacy config setting not found: {old}")
-    text = text.replace(old, new, 1)
+for symbol, desired in settings.items():
+    pattern = re.compile(rf"^(?:# )?{re.escape(symbol)}(?:=.*| is not set)$", re.MULTILINE)
+    text, count = pattern.subn(desired, text, count=1)
+    if count != 1:
+        raise SystemExit(f"Could not safely set {symbol}: expected exactly one config entry")
 path.write_text(text)
 PY
 
