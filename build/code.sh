@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Build the MuliOS code kernel profile.
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+PROFILE="code"
+BUILD_ROOT="$ROOT/build/work/$PROFILE"
+OUT_DIR="$ROOT/build/out/$PROFILE"
+PKGBUILD_SRC="$ROOT/PKGBUILD"
+CONFIG_SRC="$ROOT/build/configs/$PROFILE.config"
+
+for command in makepkg make git; do
+    command -v "$command" >/dev/null 2>&1 || {
+        echo "Error: required command not found: $command" >&2
+        exit 1
+    }
+done
+
+[[ -f "$PKGBUILD_SRC" ]] || { echo "Error: missing $PKGBUILD_SRC" >&2; exit 1; }
+[[ -f "$CONFIG_SRC" ]] || { echo "Error: missing $CONFIG_SRC" >&2; exit 1; }
+
+rm -rf -- "$BUILD_ROOT"
+mkdir -p "$BUILD_ROOT" "$OUT_DIR"
+cp -- "$PKGBUILD_SRC" "$BUILD_ROOT/PKGBUILD"
+cp -- "$CONFIG_SRC" "$BUILD_ROOT/config.x86_64"
+
+# Keep the shared upstream source/patch checksums intact while selecting a
+# distinct package base and profile-specific config file.
+python - "$BUILD_ROOT/PKGBUILD" "$PROFILE" <<'PY'
+from pathlib import Path
+import re, sys
+path = Path(sys.argv[1])
+profile = sys.argv[2]
+text = path.read_text()
+text, n = re.subn(r"(?m)^pkgbase=.*$", f"pkgbase=linux-mulios-{profile}", text, count=1)
+if n != 1:
+    raise SystemExit("Could not safely set pkgbase in PKGBUILD")
+text, n = re.subn(r"(?m)^pkgdesc=.*$", f"pkgdesc='MuliOS {profile} Linux'", text, count=1)
+if n != 1:
+    raise SystemExit("Could not safely set pkgdesc in PKGBUILD")
+path.write_text(text)
+PY
+
+# Ensure the config's local version matches this profile.
+python - "$BUILD_ROOT/config.x86_64" "$PROFILE" <<'PY'
+from pathlib import Path
+import re, sys
+path = Path(sys.argv[1])
+profile = sys.argv[2]
+text = path.read_text()
+text, n = re.subn(r'(?m)^CONFIG_LOCALVERSION=.*$', f'CONFIG_LOCALVERSION="-mulios-{profile}"', text, count=1)
+if n != 1:
+    raise SystemExit("Could not safely set CONFIG_LOCALVERSION")
+path.write_text(text)
+PY
+
+echo "Building linux-mulios-$PROFILE..."
+cd "$BUILD_ROOT"
+makepkg -s --noconfirm
+
+shopt -s nullglob
+packages=( ./*.pkg.tar.* )
+(("${#packages[@]}" > 0)) || {
+    echo "Error: makepkg completed without producing package archives." >&2
+    exit 1
+}
+cp -- "${packages[@]}" "$OUT_DIR/"
+echo "Packages copied to: $OUT_DIR"
