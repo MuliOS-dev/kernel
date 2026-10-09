@@ -1,0 +1,33 @@
+# MuliOS kernel profile builds
+
+This directory provides profile-specific Linux kernel configurations and build entry points for Arch-based MuliOS.
+
+## Profiles
+
+- `generic`: broad hardware compatibility and balanced desktop defaults.
+- `game`: low-latency scheduling; removes selected tracing/debug instrumentation without disabling security mitigations.
+- `code`: development/compilation profile; enables kernel debug information for diagnostics.
+- `ai`: compute-oriented profile; retains broad hardware support and BPF/IOMMU options where supported by the base config.
+- `study`: balanced interactive and power-aware profile.
+- `privacy`: enables available kernel security-hardening options; userspace privacy still requires separate configuration.
+- `server`: throughput-oriented, lower-tick profile with RCU callback offload where supported.
+
+Each `configs/<profile>.config` is a full configuration derived from the repository's current `config.x86_64`. Unsupported or unavailable symbols are normalized by the kernel's `make olddefconfig` during package preparation.
+
+## Build
+
+Run from any directory on an Arch Linux build host with the repository checked out:
+
+```bash
+./build/generic.sh
+./build/game.sh
+./build/code.sh
+./build/ai.sh
+./build/study.sh
+./build/privacy.sh
+./build/server.sh
+```
+
+Build scripts copy the PKGBUILD and selected configuration into a temporary working directory, rewrite the package base and config source, then invoke `makepkg -s`. Packages are emitted under `build/out/<profile>/`. This avoids changing the root `PKGBUILD` or `config.x86_64`.
+
+These profiles are starting points, not benchmark claims. Validate boot, hardware support, suspend/resume, initramfs generation, and workloads before shipping them.
