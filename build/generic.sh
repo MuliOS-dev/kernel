@@ -48,7 +48,7 @@ from pathlib import Path
 import re, sys
 path = Path(sys.argv[1])
 text = path.read_text()
-text, n = re.subn(r"(?m)^b2sums_x86_64=\\([^\\n]*\\)$", "b2sums_x86_64=('SKIP')", text, count=1)
+text, n = re.subn(r"(?m)^b2sums_x86_64=.*$", "b2sums_x86_64=('SKIP')", text, count=1)
 if n != 1:
     raise SystemExit("Could not safely update the profile config checksum")
 path.write_text(text)
