@@ -47,7 +47,7 @@ Profiles are configuration starting points, not performance guarantees. Actual r
 └── LICENSE
 ```
 
-The profile configuration files are full kernel configurations derived from the repository's base configuration. The kernel's `make olddefconfig` step may normalize options that are unavailable or renamed in the selected kernel source.
+The profile configuration files are full kernel configurations derived from the repository's base configuration. The default active LSM list is `landlock,lockdown,yama,integrity,bpf`; the default major security mode remains DAC. SELinux, AppArmor, Smack, and TOMOYO are compiled where configured but are not selected by the default `CONFIG_LSM` list. LoadPin and IPE are also compiled/configured in these profiles but are intentionally not selected until their impact is validated in a booted system. In particular, `CONFIG_SECURITY_LOADPIN_ENFORCE=y` does not make LoadPin active when `loadpin` is absent from `CONFIG_LSM`, and IPE needs an active LSM entry and a suitable policy for policy-based enforcement. SELinux must not be made the default until MuliOS includes and loads a suitable SELinux policy. The kernel's `make olddefconfig` step may normalize options that are unavailable or renamed in the selected kernel source. Always inspect the final `.config` and `/sys/kernel/security/lsm`; a compiled-in LSM is not necessarily active.
 
 ## Requirements
 
