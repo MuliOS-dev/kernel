@@ -47,7 +47,7 @@ Profiles are configuration starting points, not performance guarantees. Actual r
 └── LICENSE
 ```
 
-The profile configuration files are full kernel configurations derived from the repository's base configuration. The kernel's `make olddefconfig` step may normalize options that are unavailable or renamed in the selected kernel source.
+The profile configuration files are full kernel configurations derived from the repository's base configuration. The active LSM list selects Landlock, lockdown, Yama, LoadPin, SafeSetID, integrity, SELinux, IPE, and BPF. SELinux is the selected major MAC LSM; AppArmor, Smack, and TOMOYO remain compiled where configured but are not selected by the default `CONFIG_LSM` list. LoadPin and IPE are included so their configured policies can initialize. The kernel's `make olddefconfig` step may normalize options that are unavailable or renamed in the selected kernel source. Always inspect the final `.config` and `/sys/kernel/security/lsm`; a compiled-in LSM is not necessarily active.
 
 ## Requirements
 
