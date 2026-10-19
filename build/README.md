@@ -12,7 +12,7 @@ This directory provides profile-specific Linux kernel configurations and build e
 - `privacy`: enables available kernel security-hardening options; userspace privacy still requires separate configuration.
 - `server`: throughput-oriented, lower-tick profile with RCU callback offload where supported.
 
-Each `configs/<profile>.config` is a full configuration derived from the repository's current `config.x86_64`. Unsupported or unavailable symbols are normalized by the kernel's `make olddefconfig` during package preparation.
+Each `configs/<profile>.config` is a full configuration derived from the repository's current `config.x86_64`. The default active LSM list is `landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,ipe,bpf`, with SELinux selected as the major MAC LSM. AppArmor, Smack, and TOMOYO may be compiled in but are intentionally not selected in this list; do not enable multiple major MAC LSMs without checking the target kernel's supported stacking behavior. LoadPin and IPE are listed so they can initialize when enabled in Kconfig. A boot-time `lsm=` argument can override the configured list, so inspect `/sys/kernel/security/lsm` on the booted system. Unsupported or unavailable symbols are normalized by the kernel's `make olddefconfig` during package preparation.
 
 ## Build
 
