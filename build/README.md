@@ -16,7 +16,7 @@ Each `configs/<profile>.config` is a full configuration derived from the reposit
 
 ## MShield integration
 
-The generic `PKGBUILD` now pins and integrates MShield during the package's `prepare()` phase. The profile scripts copy this recipe, so generic, game, code, AI, study, privacy and server profile builds include the same MShield source integration. The standalone `PKGBUILD.game` recipe is updated as well.
+The generic `PKGBUILD` integrates the vendored MShield snapshot during the package's `prepare()` phase. Profile scripts copy this snapshot into their isolated build workspaces, so generic, game, code, AI, study, privacy and server profile builds use the same source without cross-repository authentication. The standalone `PKGBUILD.game` recipe is updated as well.
 
 The shipping default policy sets `ptrace_scope=1` and `ptrace_read_scope=0`: ptrace attach is restricted to descendants or callers with `CAP_SYS_PTRACE` in the target user namespace, while read-mode checks receive no additional MShield restriction for desktop compatibility. This does not remove baseline Linux ptrace checks or policy from other active LSMs.
 
