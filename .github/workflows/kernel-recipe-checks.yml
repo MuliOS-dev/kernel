@@ -18,7 +18,7 @@ jobs:
           python-version: "3.x"
       - name: Shell syntax
         run: |
-          bash -n PKGBUILD PKGBUILD.game
+          for recipe in PKGBUILD PKGBUILD.game; do bash -n "$recipe"; done
           bash -n build/*.sh
       - name: Verify source checksum array lengths
         run: |
@@ -29,12 +29,13 @@ jobs:
               test "${#source[@]}" -eq "${#b2sums[@]}"
               test "${#source[@]}" -eq "${#sha256sums[@]}"
               test "${#source_x86_64[@]}" -eq "${#b2sums_x86_64[@]}"
+              test "${#source_x86_64[@]}" -eq "${#sha256sums_x86_64[@]}"
             ' _ "$recipe"
           done
-      - name: Test pinned MShield source
+      - name: Test vendored MShield snapshot
         run: |
-          git clone https://github.com/MuliOS-dev/MShield.git mshield
-          git -C mshield checkout ecd0370ca1ec71bcee498f9e10a8d35d9fbe6825
-          bash -n mshield/build.sh
-          python3 -m compileall -q mshield/tools mshield/tests
-          (cd mshield && ./build.sh --test)
+          python3 -m compileall -q vendor/mshield/tools vendor/mshield/tests
+          (cd vendor/mshield && PYTHONPATH=. python3 -m unittest discover -s tests -v)
+          for policy in vendor/mshield/policies/*.conf; do
+            python3 vendor/mshield/tools/mshield_policy.py check "$policy"
+          done
