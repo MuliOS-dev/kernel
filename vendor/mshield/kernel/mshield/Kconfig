@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SECURITY_MSHIELD
+	bool "MShield support"
+	depends on SECURITY
+	default n
+	help
+	  MShield is an experimental MuliOS Linux Security Module. It adds
+	  kernel-enforced policy for ptrace attach and PTRACE_TRACEME, plus an
+	  optional policy for ptrace read-mode access checks.
+	  It is built into the kernel and selected through CONFIG_LSM.
+
+	  Restrictive read scopes may break process monitors and procfs consumers.
+	  Test in a disposable virtual machine before using systems with important
+	  data. If unsure, say N.
