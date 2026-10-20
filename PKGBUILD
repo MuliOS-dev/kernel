@@ -10,7 +10,6 @@ arch=(
 )
 license=(GPL-2.0-only)
 makedepends=(
-  git
   bc
   binutils
   cpio
@@ -47,7 +46,6 @@ _srctag=v${pkgver%.*}-${pkgver##*.}
 source=(
   https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
   https://github.com/archlinux/linux/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
-  mshield::git+https://github.com/MuliOS-dev/MShield.git#commit=ecd0370ca1ec71bcee498f9e10a8d35d9fbe6825
 )
 source_x86_64=(config.x86_64)
 validpgpkeys=(
@@ -59,7 +57,7 @@ b2sums=('a1d10f1b4422f55c9c87fec0d319fd3dfaf8992f40f9c3d6da1d74e6e78ef220c24cdcd
         'SKIP'
         'ee03773babee5126fb061bd7c9fb3b402c6bc96d49bce0a91a8b7a37f544b89ed38b2f4f71543dea355c965a80dfc264e9c6625da7ee5e3e7ada91441f4cf52c'
         'SKIP'
-        'SKIP')
+)
 b2sums_x86_64=('5f476b68ec9ccef233667c8c24b311c54b4a808e7cbb34118b835d0c667f254d89162805845d8125380ea6f39bb724db288d6b1a1b7d07e7e394429b1a353de6')
 
 # https://www.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc
@@ -67,7 +65,7 @@ sha256sums=('8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03'
             'SKIP'
             '8c917e7ba5cbd93491f18d11d6adbdcb1ea64fd6f8b47a0fce5d04a0ac9aa4f6'
             'SKIP'
-            'SKIP')
+)
 
 export KBUILD_BUILD_HOST=archlinux
 export KBUILD_BUILD_USER=$pkgbase
@@ -95,7 +93,7 @@ prepare() {
   cp ../config.$CARCH .config
 
   echo "Integrating MShield..."
-  local mshield_src="$srcdir/mshield"
+  local mshield_src="$startdir/mshield"
   local mshield_policy="$mshield_src/policies/default.conf"
   [[ -f "$mshield_src/tools/integrate_kernel.py" ]] || {
     echo "Error: pinned MShield source is missing or incomplete" >&2
