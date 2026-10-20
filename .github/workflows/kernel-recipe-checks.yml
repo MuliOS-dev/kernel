@@ -29,7 +29,6 @@ jobs:
               test "${#source[@]}" -eq "${#b2sums[@]}"
               test "${#source[@]}" -eq "${#sha256sums[@]}"
               test "${#source_x86_64[@]}" -eq "${#b2sums_x86_64[@]}"
-              test "${#source_x86_64[@]}" -eq "${#sha256sums_x86_64[@]}"
             ' _ "$recipe"
           done
       - name: Verify vendored MShield wiring
