@@ -19,7 +19,7 @@ jobs:
       - name: Shell syntax
         run: |
           for recipe in PKGBUILD PKGBUILD.game; do bash -n "$recipe"; done
-          bash -n build/*.sh
+          for script in build/*.sh; do bash -n "$script"; done
       - name: Verify source checksum array lengths
         run: |
           for recipe in PKGBUILD PKGBUILD.game; do
