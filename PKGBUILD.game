@@ -125,6 +125,11 @@ prepare() {
   diff -u ../config.x86_64.game .config || :
 
   make -s kernelrelease > version
+  local expected_suffix="-${pkgbase#linux-mulios-}"
+  if [[ "$pkgbase" == linux-mulios-* && "$(<version)" != *"$expected_suffix" ]]; then
+    echo "Error: kernel release $(<version) does not match package $pkgbase (expected suffix $expected_suffix)" >&2
+    return 1
+  fi
   echo "Prepared $pkgbase version $(<version)"
 }
 
