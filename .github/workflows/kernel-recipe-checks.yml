@@ -1,0 +1,56 @@
+name: Kernel recipe checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, "hardening/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  recipe-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Shell syntax
+        run: |
+          bash -n PKGBUILD PKGBUILD.game
+          bash -n build/*.sh
+      - name: Verify source checksum array lengths
+        run: |
+          python3 - <<'PY'
+          import ast
+          import re
+          from pathlib import Path
+
+          for name in ("PKGBUILD", "PKGBUILD.game"):
+              text = Path(name).read_text()
+              def array_values(key):
+                  match = re.search(rf"(?ms)^{key}=\((.*?)\)", text)
+                  if not match:
+                      raise SystemExit(f"{name}: missing {key}")
+                  return re.findall(r"'([^']*)'", match.group(1))
+              source = array_values("source")
+              b2sums = array_values("b2sums")
+              sha256sums = array_values("sha256sums")
+              if not (len(source) == len(b2sums) == len(sha256sums)):
+                  raise SystemExit(
+                      f"{name}: source/sums length mismatch: "
+                      f"{len(source)}/{len(b2sums)}/{len(sha256sums)}"
+                  )
+              for key in ("source_x86_64", "b2sums_x86_64"):
+                  if not re.search(rf"(?m)^{key}=", text):
+                      raise SystemExit(f"{name}: missing {key}")
+              print(f"{name}: source and checksum arrays each have {len(source)} entries")
+          PY
+      - name: Test pinned MShield source
+        run: |
+          git clone https://github.com/MuliOS-dev/MShield.git mshield
+          git -C mshield checkout ecd0370ca1ec71bcee498f9e10a8d35d9fbe6825
+          bash -n mshield/build.sh
+          python3 -m compileall -q mshield/tools mshield/tests
+          (cd mshield && ./build.sh --test)
