@@ -77,8 +77,6 @@ prepare() {
   cd $_srcname
 
   echo "Setting MuliOS version..."
-  rm -f
-
   local src
   for src in "${source[@]}"; do
     src="${src%%::*}"
@@ -112,7 +110,18 @@ prepare() {
   make olddefconfig
   python3 "$mshield_src/tools/integrate_kernel.py" configure --config .config
 
-  grep -q '^CONFIG_SECURITY=y
+  grep -q '^CONFIG_SECURITY=y$' .config || {
+    echo "Error: CONFIG_SECURITY is not enabled" >&2
+    return 1
+  }
+  grep -q '^CONFIG_SECURITY_MSHIELD=y$' .config || {
+    echo "Error: CONFIG_SECURITY_MSHIELD is not enabled" >&2
+    return 1
+  }
+  grep -q '^CONFIG_LSM=".*mshield' .config || {
+    echo "Error: mshield is missing from CONFIG_LSM" >&2
+    return 1
+  }
 
   make -s kernelrelease > version
   echo "Prepared $pkgbase version $(<version)"
