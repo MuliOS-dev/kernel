@@ -2,7 +2,7 @@
 
 pkgbase=linux-mulios-game
 pkgver=7.2.3.arch1
-pkgrel=3
+pkgrel=4
 pkgdesc='MuliOS game'
 url='https://github.com/MuliOS-dev/MuliOS-Arch'
 arch=(
@@ -10,6 +10,7 @@ arch=(
 )
 license=(GPL-2.0-only)
 makedepends=(
+  git
   bc
   binutils
   cpio
@@ -46,6 +47,7 @@ _srctag=v${pkgver%.*}-${pkgver##*.}
 source=(
   https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
   $url/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
+  mshield::git+https://github.com/MuliOS-dev/MShield.git#commit=ecd0370ca1ec71bcee498f9e10a8d35d9fbe6825
 )
 source_x86_64=(config.x86_64.game)
 validpgpkeys=(
@@ -56,6 +58,7 @@ validpgpkeys=(
 b2sums=('a1d10f1b4422f55c9c87fec0d319fd3dfaf8992f40f9c3d6da1d74e6e78ef220c24cdcd5b689070fb4a287070d1cb3659dc9ea79e5500027854f32c1326c67f7'
         'SKIP'
         'ee03773babee5126fb061bd7c9fb3b402c6bc96d49bce0a91a8b7a37f544b89ed38b2f4f71543dea355c965a80dfc264e9c6625da7ee5e3e7ada91441f4cf52c'
+        'SKIP'
         'SKIP')
 b2sums_x86_64=('fc458f3230710ace67f1c84de6715943d85962d4c2153eb85d956ffd9d4ad6a6345ffbbe4c0fc1679ec04ef5c26ba0534b3fa5d6289a7ea7bf5a8a749c3caf68')
 
@@ -63,6 +66,7 @@ b2sums_x86_64=('fc458f3230710ace67f1c84de6715943d85962d4c2153eb85d956ffd9d4ad6a6
 sha256sums=('8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03'
             'SKIP'
             '8c917e7ba5cbd93491f18d11d6adbdcb1ea64fd6f8b47a0fce5d04a0ac9aa4f6'
+            'SKIP'
             'SKIP')
 
 export KBUILD_BUILD_HOST=archlinux
@@ -73,7 +77,6 @@ prepare() {
   cd $_srcname
 
   echo "Setting MuliOS version..."
-  rm -f
 
   local src
   for src in "${source[@]}"; do
@@ -90,7 +93,37 @@ prepare() {
 
   echo "Setting config..."
   cp ../config.x86_64.game .config
+
+  echo "Integrating MShield..."
+  local mshield_src="$srcdir/mshield"
+  local mshield_policy="$mshield_src/policies/default.conf"
+  [[ -f "$mshield_src/tools/integrate_kernel.py" ]] || {
+    echo "Error: pinned MShield source is missing or incomplete" >&2
+    return 1
+  }
+  local mshield_scope mshield_read_scope
+  mshield_scope="$(python3 "$mshield_src/tools/mshield_policy.py" scope "$mshield_policy")"
+  mshield_read_scope="$(python3 "$mshield_src/tools/mshield_policy.py" read-scope "$mshield_policy")"
+  python3 "$mshield_src/tools/integrate_kernel.py" install \
+    --kernel-src "$PWD" --repo-root "$mshield_src" \
+    --scope "$mshield_scope" --read-scope "$mshield_read_scope"
+  python3 "$mshield_src/tools/integrate_kernel.py" configure --config .config
   make olddefconfig
+  python3 "$mshield_src/tools/integrate_kernel.py" configure --config .config
+
+  grep -q '^CONFIG_SECURITY=y$' .config || {
+    echo "Error: CONFIG_SECURITY is not enabled" >&2
+    return 1
+  }
+  grep -q '^CONFIG_SECURITY_MSHIELD=y$' .config || {
+    echo "Error: CONFIG_SECURITY_MSHIELD is not enabled" >&2
+    return 1
+  }
+  grep -q '^CONFIG_LSM=".*mshield' .config || {
+    echo "Error: mshield is missing from CONFIG_LSM" >&2
+    return 1
+  }
+
   diff -u ../config.x86_64.game .config || :
 
   make -s kernelrelease > version
