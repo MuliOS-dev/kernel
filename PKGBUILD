@@ -94,6 +94,7 @@ prepare() {
 
   echo "Integrating MShield..."
   local mshield_src="$startdir/mshield"
+  [[ -d "$mshield_src" ]] || mshield_src="$startdir/vendor/mshield"
   local mshield_policy="$mshield_src/policies/default.conf"
   [[ -f "$mshield_src/tools/integrate_kernel.py" ]] || {
     echo "Error: pinned MShield source is missing or incomplete" >&2
