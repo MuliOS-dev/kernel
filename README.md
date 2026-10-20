@@ -55,6 +55,16 @@ Build on a supported Arch Linux x86_64 environment. Install the build tools and 
 
 Do not run `makepkg` or the profile build scripts as root. Use a regular build user with write access to the checkout and output directories.
 
+## MShield security integration
+
+The generic kernel package recipe and standalone game recipe integrate MShield from a pinned Git commit during `prepare()`. Profile build scripts that derive their recipe from the generic `PKGBUILD` inherit the same integration. The package build verifies that `CONFIG_SECURITY_MSHIELD=y` and `mshield` is present in `CONFIG_LSM` after configuration normalization.
+
+The pinned MShield default policy adds descendant-aware ptrace attach restrictions while leaving `PTRACE_MODE_READ` checks unchanged for compatibility. MShield is an experimental, narrow LSM, not a replacement for SELinux or a general MAC policy engine. It is not independently audited; test the built kernel in a disposable VM and keep a known-good kernel.
+
+MShield policy can disrupt debuggers and process monitoring when stricter read scopes are selected. Kernel builds should not silently activate SELinux, AppArmor, or other major LSMs as a side effect. At runtime, verify `cat /sys/kernel/security/lsm` and the MShield initialization log rather than inferring enforcement from the compiled config alone.
+
+The recipe pins a specific MShield commit so builds are repeatable. After the MShield PR is merged, update the pin to a commit that remains fetchable from the MShield default branch if the feature branch will be deleted or squash-merged.
+
 ## Getting the source
 
 ```bash
