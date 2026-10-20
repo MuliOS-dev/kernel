@@ -32,6 +32,15 @@ jobs:
               test "${#source_x86_64[@]}" -eq "${#sha256sums_x86_64[@]}"
             ' _ "$recipe"
           done
+      - name: Verify vendored MShield wiring
+        run: |
+          test -f vendor/mshield/tools/integrate_kernel.py
+          test -f vendor/mshield/kernel/mshield/mshield_lsm.c
+          grep -Fq 'local mshield_src="$startdir/mshield"' PKGBUILD
+          grep -Fq 'local mshield_src="$startdir/vendor/mshield"' PKGBUILD.game
+          for script in build/*.sh; do
+            grep -Fq 'cp -a -- "$ROOT/vendor/mshield" "$BUILD_ROOT/mshield"' "$script"
+          done
       - name: Test vendored MShield snapshot
         run: |
           python3 -m compileall -q vendor/mshield/tools vendor/mshield/tests
