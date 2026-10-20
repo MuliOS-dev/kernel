@@ -2,7 +2,7 @@
 
 pkgbase=linux-mulios-generic
 pkgver=7.2.3.arch1
-pkgrel=4
+pkgrel=5
 pkgdesc='MuliOS generic Linux'
 url='https://github.com/MuliOS-dev/MuliOS-Arch'
 arch=(
