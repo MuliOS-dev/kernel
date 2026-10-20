@@ -43,6 +43,13 @@ jobs:
               exit 1
             }
           done
+      - name: Verify kernel packaging safeguards
+        run: |
+          for recipe in PKGBUILD PKGBUILD.game; do
+            grep -Fq 'DEPMOD=/usr/bin/depmod modules_install' "$recipe"
+            grep -Fq 'rm -f -- "$modulesdir/build"' "$recipe"
+            grep -Fq 'does not match package $pkgbase' "$recipe"
+          done
       - name: Verify vendored MShield wiring
         run: |
           test -f vendor/mshield/tools/integrate_kernel.py
