@@ -126,6 +126,11 @@ prepare() {
   diff -u ../config.$CARCH .config || :
 
   make -s kernelrelease > version
+  local expected_suffix="-${pkgbase#linux-mulios-}"
+  if [[ "$pkgbase" == linux-mulios-* && "$(<version)" != *"$expected_suffix" ]]; then
+    echo "Error: kernel release $(<version) does not match package $pkgbase (expected suffix $expected_suffix)" >&2
+    return 1
+  fi
   echo "Prepared $pkgbase version $(<version)"
 }
 
@@ -172,7 +177,7 @@ _package() {
 
   echo "Installing modules..."
   ZSTD_CLEVEL=19 make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 \
-    DEPMOD=/usr/bin/depmod modules_install  # Suppress depmod
+    DEPMOD=/usr/bin/depmod modules_install
 
   # remove build link
   rm -f -- "$modulesdir/build"
