@@ -31,6 +31,18 @@ jobs:
               test "${#source_x86_64[@]}" -eq "${#b2sums_x86_64[@]}"
             ' _ "$recipe"
           done
+      - name: Verify MShield is enabled in all kernel presets
+        run: |
+          for config in config.x86_64 config.x86_64.game build/configs/*.config; do
+            grep -Fxq 'CONFIG_SECURITY_MSHIELD=y' "$config" || {
+              echo "MShield is not enabled in $config" >&2
+              exit 1
+            }
+            grep -Fxq 'CONFIG_LSM="landlock,lockdown,yama,mshield,integrity,bpf"' "$config" || {
+              echo "MShield is missing from CONFIG_LSM in $config" >&2
+              exit 1
+            }
+          done
       - name: Verify vendored MShield wiring
         run: |
           test -f vendor/mshield/tools/integrate_kernel.py
