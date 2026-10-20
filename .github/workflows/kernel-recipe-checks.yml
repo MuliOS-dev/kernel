@@ -1,0 +1,40 @@
+name: Kernel recipe checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, "hardening/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  recipe-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Shell syntax
+        run: |
+          bash -n PKGBUILD PKGBUILD.game
+          bash -n build/*.sh
+      - name: Verify source checksum array lengths
+        run: |
+          for recipe in PKGBUILD PKGBUILD.game; do
+            bash -c '
+              source "$1"
+              printf "%s: source=%d b2sums=%d sha256sums=%d\n" "$1" "${#source[@]}" "${#b2sums[@]}" "${#sha256sums[@]}"
+              test "${#source[@]}" -eq "${#b2sums[@]}"
+              test "${#source[@]}" -eq "${#sha256sums[@]}"
+              test "${#source_x86_64[@]}" -eq "${#b2sums_x86_64[@]}"
+            ' _ "$recipe"
+          done
+      - name: Test pinned MShield source
+        run: |
+          git clone https://github.com/MuliOS-dev/MShield.git mshield
+          git -C mshield checkout ecd0370ca1ec71bcee498f9e10a8d35d9fbe6825
+          bash -n mshield/build.sh
+          python3 -m compileall -q mshield/tools mshield/tests
+          (cd mshield && ./build.sh --test)
