@@ -9,7 +9,7 @@ OUT_DIR="$ROOT/build/out/$PROFILE"
 PKGBUILD_SRC="$ROOT/PKGBUILD"
 CONFIG_SRC="$ROOT/build/configs/$PROFILE.config"
 
-for command in makepkg make git; do
+for command in makepkg make; do
     command -v "$command" >/dev/null 2>&1 || {
         echo "Error: required command not found: $command" >&2
         exit 1
@@ -23,6 +23,7 @@ rm -rf -- "$BUILD_ROOT"
 mkdir -p "$BUILD_ROOT" "$OUT_DIR"
 cp -- "$PKGBUILD_SRC" "$BUILD_ROOT/PKGBUILD"
 cp -- "$CONFIG_SRC" "$BUILD_ROOT/config.x86_64"
+cp -a -- "$ROOT/vendor/mshield" "$BUILD_ROOT/mshield"
 
 # Keep the shared upstream source/patch checksums intact while selecting a
 # distinct package base and profile-specific config file.
