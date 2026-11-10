@@ -2,9 +2,9 @@
 
 pkgbase=linux-mulios-gam
 pkgver=7.2.3.arch1
-pkgrel=5
+pkgrel=6
 pkgdesc='MuliOS gaming Linux'
-url='https://github.com/MuliOS-dev/MuliOS-Arch'
+url='https://github.com/MuliOS-dev/kernel'
 arch=(
   x86_64
 )
@@ -178,7 +178,7 @@ prepare() {
     privacy) expected_suffix=PRV ;;
     server) expected_suffix=SERV ;;
   esac
-  if [[ ! "$(<version)" =~ ^M[0-9]{2}\.[0-9]{2}\.${expected_suffix}$ ]]; then
+  if [[ ! "$(<version)" =~ ^${pkgver%.*}-M[0-9]{2}\.[0-9]{2}-${expected_suffix}$ ]]; then
     echo "Error: kernel release $(<version) does not match MuliOS edition $edition" >&2
     return 1
   fi
