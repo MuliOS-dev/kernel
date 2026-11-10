@@ -6,11 +6,11 @@ This directory provides profile-specific Linux kernel configurations and build e
 
 - `GEN` (`CONFIG_MULIOS_GEN`): broad hardware compatibility, balanced `schedutil`, 300 Hz tick.
 - `GAM` (`CONFIG_MULIOS_GAME`): 1000 Hz tick and performance CPUFreq default; Kprobes and tracing are disabled, and CPU code generation remains generic.
-- `CODE` (`CONFIG_MULIOS_CODE`): kernel debug information plus KVM/vhost, BPF, cgroups, and namespaces.
+- `COD` (`CONFIG_MULIOS_CODE`): kernel debug information plus KVM/vhost, BPF, cgroups, and namespaces.
 - `AI` (`CONFIG_MULIOS_AI`): performance CPUFreq default, NUMA, Hugetlb vmemmap optimization, a 1 MiB printk buffer, caller metadata and dynamic-debug support; transparent huge pages use MADVISE.
 - `STU` (`CONFIG_MULIOS_STU`): laptop and runtime power-management drivers, PCIe ASPM power-save default, `schedutil`, 300 Hz tick.
-- `PRV` (`CONFIG_MULIOS_PRV`): strict MShield read policy and additional kernel hardening.
-- `SERV` (`CONFIG_MULIOS_SERV`): NUMA, KVM/vhost, network scaling, and a 250 Hz tick.
+- `PRI` (`CONFIG_MULIOS_PRV`): strict MShield read policy and additional kernel hardening.
+- `SRV` (`CONFIG_MULIOS_SERV`): NUMA, KVM/vhost, network scaling, and a 250 Hz tick.
 
 All seven editions share broad device drivers and `CONFIG_SECURITY_MSHIELD=y`. The Kconfig choice presents one edition; `mulios-kernel.py` validates saved configs before Kconfig normalization and rejects conflicting or missing selections.
 
