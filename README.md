@@ -8,7 +8,7 @@ MuliOS Kernel provides profile-specific Linux kernel configurations and Arch Lin
 
 ## Kernel editions and release identity
 
-MuliOS release IDs use `MYY.MM.SUFFIX`. The upstream Linux version is retained in the kernel release. The year and month are generated in UTC from `SOURCE_DATE_EPOCH` when supplied and otherwise from the release build date. The resulting `uname -r` and `/lib/modules` identity is `<upstream-version>-M<YY>.<MM>-<PROFILE>`, for example `7.2.3-M26.11-GEN`. The same value is recorded in `/usr/share/mulios-kernels/*.release`. The seven profile suffixes are `GEN`, `GAM`, `CODE`, `AI`, `STU`, `PRV`, and `SERV`.
+MuliOS release IDs retain the upstream Linux version and use `-MYY.MM-SUFFIX`. The upstream Linux version is retained in the kernel release. The year and month are generated in UTC from `SOURCE_DATE_EPOCH` when supplied and otherwise from the release build date. The resulting `uname -r` and `/lib/modules` identity is `<upstream-version>-M<YY>.<MM>-<PROFILE>`, for example `7.2.3-M26.11-GEN`. The same value is recorded in `/usr/share/mulios-kernels/*.release`. The seven profile suffixes are `GEN`, `GAM`, `CODE`, `AI`, `STU`, `PRV`, and `SERV`.
 
 The edition choice is defined in [Kconfig.mulios](Kconfig.mulios). Generic is the interactive Kconfig default; profile builds explicitly select their edition. Saved configs are validated before `olddefconfig`, since Kconfig choices may normalize conflicting values. The validator reports `ERROR: Conflicting MuliOS Kernel.` with the conflicting editions.
 
