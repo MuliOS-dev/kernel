@@ -121,6 +121,10 @@ prepare() {
     echo "Error: mshield is missing from CONFIG_LSM" >&2
     return 1
   }
+  grep -q '^# CONFIG_PROC_KCORE is not set$' .config || {
+    echo "Error: /proc/kcore must be disabled in MuliOS kernels" >&2
+    return 1
+  }
 
   diff -u ../config.x86_64.game .config || :
 

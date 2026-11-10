@@ -122,6 +122,22 @@ prepare() {
     echo "Error: mshield is missing from CONFIG_LSM" >&2
     return 1
   }
+  grep -q '^# CONFIG_PROC_KCORE is not set$' .config || {
+    echo "Error: /proc/kcore must be disabled in MuliOS kernels" >&2
+    return 1
+  }
+  if [[ "$pkgbase" == linux-mulios-privacy* ]]; then
+    local symbol
+    for symbol in CONFIG_KEXEC CONFIG_KEXEC_FILE CONFIG_KEXEC_HANDOVER \
+      CONFIG_KEXEC_HANDOVER_DEBUGFS CONFIG_CRASH_DUMP CONFIG_LIVEUPDATE \
+      CONFIG_LIVEUPDATE_MEMFD CONFIG_HIBERNATION CONFIG_PROC_VMCORE \
+      CONFIG_PROC_VMCORE_DEVICE_DUMP; do
+      grep -q "^# $symbol is not set$" .config || {
+        echo "Error: $symbol must be disabled in the Privacy profile" >&2
+        return 1
+      }
+    done
+  fi
 
   diff -u ../config.$CARCH .config || :
 

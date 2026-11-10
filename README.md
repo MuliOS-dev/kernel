@@ -11,9 +11,9 @@ MuliOS Kernel provides profile-specific Linux kernel configurations and Arch Lin
 | Profile | Intended use | Configuration focus |
 | --- | --- | --- |
 | **Generic** | Everyday desktop use and broad compatibility | Balanced defaults and general hardware support |
-| **Game** | Gaming and latency-sensitive desktop workloads | Disables selected tracing and debugging instrumentation |
+| **Game** | Gaming and latency-sensitive desktop workloads | Native-CPU code generation, performance CPU governor, low-latency scheduling, selected tracing/debug instrumentation disabled |
 | **Code** | Software development and debugging | Enables kernel debug information for diagnostics |
-| **AI** | AI and compute-oriented workloads | Compute-oriented configuration while retaining broad platform support |
+| **AI** | AI and compute-oriented workloads | Native-CPU code generation, performance CPU governor, huge-page defaults, timestamped/caller-tagged kernel logs with a 1 MiB buffer |
 | **Study** | Study, browsing, and everyday productivity | Balanced interactive and power-aware settings |
 | **Privacy** | Systems prioritizing kernel hardening | Enables selected kernel hardening options; userspace privacy requires separate configuration |
 | **Server** | Server workloads | Server-oriented configuration, including a lower scheduler tick rate |
@@ -33,6 +33,7 @@ Profiles are configuration starting points, not performance guarantees. Actual r
 │   ├── game.sh               # Build Game profile
 │   ├── code.sh               # Build Code profile
 │   ├── ai.sh                 # Build AI profile
+│   ├── custom.sh             # Build a saved custom profile
 │   ├── study.sh              # Build Study profile
 │   ├── privacy.sh            # Build Privacy profile
 │   ├── server.sh             # Build Server profile
@@ -63,7 +64,7 @@ The pinned MShield default policy adds descendant-aware ptrace attach restrictio
 
 MShield policy can disrupt debuggers and process monitoring when stricter read scopes are selected. Kernel builds should not silently activate SELinux, AppArmor, or other major LSMs as a side effect. At runtime, verify `cat /sys/kernel/security/lsm` and the MShield initialization log rather than inferring enforcement from the compiled config alone.
 
-The vendored snapshot is recorded in `vendor/mshield/README.md`. Update it deliberately from an audited upstream MShield commit, and keep the integration tests and package recipes in sync.
+The vendored snapshot is recorded in `vendor/mshield/README.md`. Update it deliberately from an audited upstream MShield commit, and keep the integration tests and package recipes in sync. The Privacy build selects MShield's `hardened.conf` policy (attach scope 1, read scope 1); the other six profiles use `default.conf` (attach scope 1, read scope 0). Read scope 1 can restrict process monitors and applications that inspect unrelated processes.
 
 ## Getting the source
 
@@ -117,6 +118,8 @@ For example, Generic profile packages are emitted under `build/out/generic/`. Th
 
 Builds download and compile a full Linux kernel and can take substantial time, disk space, and memory. Keep the build environment up to date and ensure sufficient free storage before starting.
 
+Game and AI profiles request the highest frequency supported by the CPUFreq policy and use `CONFIG_X86_NATIVE_CPU` for CPU-specific code generation. This raises power draw and heat; firmware, cooling, and thermal limits still govern sustained clocks. Native-CPU builds can fail to boot on older/different processors, so build these profiles on the machine that will run them. The setting targets that CPU's instruction set; it does not overclock it. AI enables timestamped, caller-tagged printk records and a larger log ring buffer by default. Other additional logging/tracing options are available through custom profiles and stay disabled in the normal profiles, except for Code's development diagnostics. See [build/README.md](build/README.md#custom-profiles-from-the-shell) for shell-based config editing and custom builds.
+
 ## Privacy profile hardening
 
 The Privacy profile currently requests the following kernel options:
@@ -124,7 +127,12 @@ The Privacy profile currently requests the following kernel options:
 - `CONFIG_INIT_ON_FREE_DEFAULT_ON=y`: initialize freed memory by default.
 - `CONFIG_ZERO_CALL_USED_REGS=used-gpr`: clear used general-purpose registers on supported function returns.
 - `CONFIG_PROC_KCORE` disabled: do not expose the kernel core image through `/proc/kcore`.
+- `CONFIG_KEXEC` and `CONFIG_KEXEC_FILE` disabled: prevent both kexec system calls from replacing the running kernel without a reboot.
+- `CONFIG_CRASH_DUMP`, `/proc/vmcore`, and kexec handover disabled: remove crash-dump and live-update paths that expose or preserve kernel memory. This reduces post-crash diagnostics and live-update functionality.
+- `CONFIG_HIBERNATION` disabled: avoid writing a hibernation image containing system memory to persistent storage.
 - `CONFIG_DEBUG_FS_ALLOW_ALL` disabled and `CONFIG_DEBUG_FS_ALLOW_NONE=y`: restrict debugfs exposure according to the selected kernel's implementation.
+
+All seven shipping profiles disable `CONFIG_PROC_KCORE`, reducing exposure of the kernel memory image even on profiles that retain other debugging facilities.
 
 Kernel Kconfig may normalize or reject options that are not available in the selected source tree. Inspect the final build configuration and verify the behavior on a booted test system before distributing a kernel. These options do not replace userspace security controls or a broader privacy review.
 

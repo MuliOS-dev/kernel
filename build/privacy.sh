@@ -24,6 +24,9 @@ mkdir -p "$BUILD_ROOT" "$OUT_DIR"
 cp -- "$PKGBUILD_SRC" "$BUILD_ROOT/PKGBUILD"
 cp -- "$CONFIG_SRC" "$BUILD_ROOT/config.x86_64"
 cp -a -- "$ROOT/vendor/mshield" "$BUILD_ROOT/mshield"
+# The Privacy profile selects MShield's existing stricter read policy.
+cp -- "$BUILD_ROOT/mshield/policies/hardened.conf" \
+    "$BUILD_ROOT/mshield/policies/default.conf"
 
 # Keep the shared upstream source/patch checksums intact while selecting a
 # distinct package base and profile-specific config file.
@@ -77,6 +80,16 @@ path = Path(sys.argv[1])
 text = path.read_text()
 settings = {
     "CONFIG_PROC_KCORE": "# CONFIG_PROC_KCORE is not set",
+    "CONFIG_KEXEC": "# CONFIG_KEXEC is not set",
+    "CONFIG_KEXEC_FILE": "# CONFIG_KEXEC_FILE is not set",
+    "CONFIG_KEXEC_HANDOVER": "# CONFIG_KEXEC_HANDOVER is not set",
+    "CONFIG_KEXEC_HANDOVER_DEBUGFS": "# CONFIG_KEXEC_HANDOVER_DEBUGFS is not set",
+    "CONFIG_CRASH_DUMP": "# CONFIG_CRASH_DUMP is not set",
+    "CONFIG_LIVEUPDATE": "# CONFIG_LIVEUPDATE is not set",
+    "CONFIG_LIVEUPDATE_MEMFD": "# CONFIG_LIVEUPDATE_MEMFD is not set",
+    "CONFIG_HIBERNATION": "# CONFIG_HIBERNATION is not set",
+    "CONFIG_PROC_VMCORE": "# CONFIG_PROC_VMCORE is not set",
+    "CONFIG_PROC_VMCORE_DEVICE_DUMP": "# CONFIG_PROC_VMCORE_DEVICE_DUMP is not set",
     "CONFIG_INIT_ON_FREE_DEFAULT_ON": "CONFIG_INIT_ON_FREE_DEFAULT_ON=y",
     "CONFIG_ZERO_CALL_USED_REGS": "CONFIG_ZERO_CALL_USED_REGS=used-gpr",
     "CONFIG_DEBUG_FS_ALLOW_ALL": "# CONFIG_DEBUG_FS_ALLOW_ALL is not set",
