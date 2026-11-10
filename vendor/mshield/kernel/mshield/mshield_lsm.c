@@ -30,7 +30,7 @@
 static int mshield_ptrace_scope = MSHIELD_DEFAULT_PTRACE_SCOPE;
 static int mshield_read_scope = MSHIELD_DEFAULT_READ_SCOPE;
 
-static int __init mshield_parse_scope(char *value, int *scope,
+static int __init mshield_parse_scope(char *value, int *scope, int minimum,
                                       const char *parameter)
 {
         int parsed;
@@ -41,6 +41,12 @@ static int __init mshield_parse_scope(char *value, int *scope,
                 return 0;
         }
 
+        if (parsed < minimum) {
+                pr_warn("MShield: ignoring %s=%d below compiled policy floor %d\n",
+                        parameter, parsed, minimum);
+                return 0;
+        }
+
         WRITE_ONCE(*scope, parsed);
         return 0;
 }
@@ -48,17 +54,20 @@ static int __init mshield_parse_scope(char *value, int *scope,
 static int __init mshield_parse_ptrace_scope(char *value)
 {
         return mshield_parse_scope(value, &mshield_ptrace_scope,
+                                   MSHIELD_DEFAULT_PTRACE_SCOPE,
                                    "ptrace_scope");
 }
 early_param("mshield.ptrace_scope", mshield_parse_ptrace_scope);
 
 static int __init mshield_parse_read_scope(char *value)
 {
-        return mshield_parse_scope(value, &mshield_read_scope, "read_scope");
+        return mshield_parse_scope(value, &mshield_read_scope,
+                                   MSHIELD_DEFAULT_READ_SCOPE, "read_scope");
 }
 early_param("mshield.read_scope", mshield_parse_read_scope);
 
-/* Walk the target process's real-parent chain under RCU. Normalize threads
+/*
+ * Walk the target process's real-parent chain under RCU. Normalize threads
  * to their group leaders so policy is process-based rather than thread-based.
  */
 static bool mshield_is_descendant(struct task_struct *parent,
@@ -143,8 +152,12 @@ static int mshield_ptrace_access_check(struct task_struct *child,
                 operation = "ptrace attach";
         } else if (mode & PTRACE_MODE_READ) {
                 scope = READ_ONCE(mshield_read_scope);
+                /* The common compatibility mode needs no further policy work. */
+                if (likely(scope == MSHIELD_SCOPE_OFF))
+                        return 0;
                 operation = "ptrace read";
         } else {
+                /* Unknown access modes are left to the core ptrace checks. */
                 return 0;
         }
 
@@ -161,6 +174,7 @@ static int mshield_ptrace_traceme(struct task_struct *parent)
         switch (scope) {
         case MSHIELD_SCOPE_OFF:
         case MSHIELD_SCOPE_DESCENDANTS:
+                /* The requested tracer is the caller's parent. */
                 return 0;
         case MSHIELD_SCOPE_CAPABILITY:
                 if (has_ns_capability(parent, current_user_ns(),
@@ -176,6 +190,7 @@ static int mshield_ptrace_traceme(struct task_struct *parent)
 
 static const struct lsm_id mshield_lsmid = {
         .name = "mshield",
+        /* Private LSM: no upstream identifier is assigned yet. */
         .id = LSM_ID_UNDEF,
 };
 

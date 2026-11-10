@@ -1,6 +1,6 @@
 # Maintainer: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
 
-pkgbase=linux-mulios-generic
+pkgbase=linux-mulios-gen
 pkgver=7.2.3.arch1
 pkgrel=5
 pkgdesc='MuliOS generic Linux'
@@ -58,7 +58,7 @@ b2sums=('a1d10f1b4422f55c9c87fec0d319fd3dfaf8992f40f9c3d6da1d74e6e78ef220c24cdcd
         'ee03773babee5126fb061bd7c9fb3b402c6bc96d49bce0a91a8b7a37f544b89ed38b2f4f71543dea355c965a80dfc264e9c6625da7ee5e3e7ada91441f4cf52c'
         'SKIP'
 )
-b2sums_x86_64=('5f476b68ec9ccef233667c8c24b311c54b4a808e7cbb34118b835d0c667f254d89162805845d8125380ea6f39bb724db288d6b1a1b7d07e7e394429b1a353de6')
+b2sums_x86_64=('f45133e78d8023036c886c73d32fa29b088a7bad3acb539fdf84b87bdbf1ab02e654fa35c65d712c532ebf0da0ca849911e58c1eb929df59ebe25a174261890b')
 
 # https://www.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc
 sha256sums=('8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03'
@@ -92,6 +92,30 @@ prepare() {
   echo "Setting config..."
   cp ../config.$CARCH .config
 
+  local edition
+  case "$pkgbase" in
+    linux-mulios-gen|linux-mulios-gen-*) edition=gen ;;
+    linux-mulios-gam|linux-mulios-gam-*) edition=game ;;
+    linux-mulios-code|linux-mulios-code-*) edition=code ;;
+    linux-mulios-ai|linux-mulios-ai-*) edition=ai ;;
+    linux-mulios-stu|linux-mulios-stu-*) edition=study ;;
+    linux-mulios-prv|linux-mulios-prv-*) edition=privacy ;;
+    linux-mulios-serv|linux-mulios-serv-*) edition=server ;;
+    *) echo "Error: unsupported MuliOS kernel package base: $pkgbase" >&2; return 1 ;;
+  esac
+  local mulios_tool="$startdir/mulios-kernel.py"
+  [[ -f "$mulios_tool" ]] || {
+    echo "Error: MuliOS kernel tooling is missing: $mulios_tool" >&2
+    return 1
+  }
+
+  # Reject stale conflicting edition values before Kconfig's choice can normalize them.
+  if grep -Eq '^(# )?CONFIG_MULIOS_(GEN|GAME|CODE|AI|STU|PRV|SERV)(=| is not set$)' .config; then
+    python3 "$mulios_tool" validate --config .config --edition "$edition"
+  fi
+  python3 "$mulios_tool" configure --config .config --edition "$edition"
+  python3 "$mulios_tool" install --kernel-src "$PWD" --kconfig "$startdir/Kconfig.mulios"
+
   echo "Integrating MShield..."
   local mshield_src="$startdir/mshield"
   [[ -d "$mshield_src" ]] || mshield_src="$startdir/vendor/mshield"
@@ -107,8 +131,10 @@ prepare() {
     --kernel-src "$PWD" --repo-root "$mshield_src" \
     --scope "$mshield_scope" --read-scope "$mshield_read_scope"
   python3 "$mshield_src/tools/integrate_kernel.py" configure --config .config
+  python3 "$mulios_tool" validate --config .config --edition "$edition"
   make olddefconfig
   python3 "$mshield_src/tools/integrate_kernel.py" configure --config .config
+  python3 "$mulios_tool" validate --config .config --edition "$edition"
 
   grep -q '^CONFIG_SECURITY=y$' .config || {
     echo "Error: CONFIG_SECURITY is not enabled" >&2
@@ -122,10 +148,40 @@ prepare() {
     echo "Error: mshield is missing from CONFIG_LSM" >&2
     return 1
   }
+  grep -q '^# CONFIG_PROC_KCORE is not set$' .config || {
+    echo "Error: /proc/kcore must be disabled in MuliOS kernels" >&2
+    return 1
+  }
+  if [[ "$edition" == privacy ]]; then
+    local symbol
+    for symbol in CONFIG_KEXEC CONFIG_KEXEC_FILE CONFIG_KEXEC_HANDOVER \
+      CONFIG_KEXEC_HANDOVER_DEBUGFS CONFIG_CRASH_DUMP CONFIG_LIVEUPDATE \
+      CONFIG_LIVEUPDATE_MEMFD CONFIG_HIBERNATION CONFIG_PROC_VMCORE \
+      CONFIG_PROC_VMCORE_DEVICE_DUMP; do
+      grep -q "^# $symbol is not set$" .config || {
+        echo "Error: $symbol must be disabled in the Privacy profile" >&2
+        return 1
+      }
+    done
+  fi
 
   diff -u ../config.$CARCH .config || :
 
   make -s kernelrelease > version
+  local expected_suffix
+  case "$edition" in
+    gen) expected_suffix=GEN ;;
+    game) expected_suffix=GAM ;;
+    code) expected_suffix=CODE ;;
+    ai) expected_suffix=AI ;;
+    study) expected_suffix=STU ;;
+    privacy) expected_suffix=PRV ;;
+    server) expected_suffix=SERV ;;
+  esac
+  if [[ ! "$(<version)" =~ ^M[0-9]{2}\.[0-9]{2}\.${expected_suffix}$ ]]; then
+    echo "Error: kernel release $(<version) does not match MuliOS edition $edition" >&2
+    return 1
+  fi
   echo "Prepared $pkgbase version $(<version)"
 }
 
@@ -169,13 +225,15 @@ _package() {
 
   # Used by mkinitcpio to name the kernel
   echo "$pkgbase" | install -Dm644 /dev/stdin "$modulesdir/pkgbase"
+  install -Dm644 <(printf 'mulios_release=%s\nupstream_linux=%s\npackage_version=%s\nprofile=%s\n' "$(<version)" "${pkgver%.*}" "$pkgver" "$edition") \
+    "$pkgdir/usr/share/mulios-kernels/$pkgbase.release"
 
   echo "Installing modules..."
   ZSTD_CLEVEL=19 make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 \
-    DEPMOD=/doesnt/exist modules_install  # Suppress depmod
+    DEPMOD=/usr/bin/depmod modules_install
 
   # remove build link
-  rm "$modulesdir"/build
+  rm -f -- "$modulesdir/build"
 }
 
 _package-headers() {
