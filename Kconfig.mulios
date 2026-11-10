@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+choice
+	prompt "MuliOS kernel edition"
+	default MULIOS_GEN
+	help
+	  Select exactly one MuliOS kernel edition. The build tooling validates
+	  saved configurations before Kconfig can normalize conflicting values.
+
+config MULIOS_GEN
+	bool "Generic (GEN)"
+
+config MULIOS_GAME
+	bool "Gaming (GAM)"
+
+config MULIOS_CODE
+	bool "Development (CODE)"
+
+config MULIOS_AI
+	bool "Artificial Intelligence (AI)"
+
+config MULIOS_STU
+	bool "Study / Laptop (STU)"
+
+config MULIOS_PRV
+	bool "Privacy (PRV)"
+
+config MULIOS_SERV
+	bool "Server (SERV)"
+
+endchoice

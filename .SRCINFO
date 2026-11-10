@@ -1,7 +1,7 @@
-pkgbase = linux-mulios-generic
+pkgbase = linux-mulios-gen
 	pkgdesc = MuliOS generic Linux
 	pkgver = 7.2.3.arch1
-	pkgrel = 3
+	pkgrel = 5
 	url = https://github.com/MuliOS-dev/MuliOS-Arch
 	arch = x86_64
 	license = GPL-2.0-only
@@ -47,14 +47,14 @@ pkgbase = linux-mulios-generic
 	b2sums = ee03773babee5126fb061bd7c9fb3b402c6bc96d49bce0a91a8b7a37f544b89ed38b2f4f71543dea355c965a80dfc264e9c6625da7ee5e3e7ada91441f4cf52c
 	b2sums = SKIP
 	source_x86_64 = config.x86_64
-	b2sums_x86_64 = 5f476b68ec9ccef233667c8c24b311c54b4a808e7cbb34118b835d0c667f254d89162805845d8125380ea6f39bb724db288d6b1a1b7d07e7e394429b1a353de6
+	b2sums_x86_64 = f45133e78d8023036c886c73d32fa29b088a7bad3acb539fdf84b87bdbf1ab02e654fa35c65d712c532ebf0da0ca849911e58c1eb929df59ebe25a174261890b
 
-pkgname = linux-mulios-generic
+pkgname = linux-mulios-gen
 	pkgdesc = The MuliOS generic Linux kernel and modules
 	depends = coreutils
 	depends = initramfs
 	depends = kmod
-	optdepends = linux-mulios-generic-headers: headers and scripts for building modules
+	optdepends = linux-mulios-gen-headers: headers and scripts for building modules
 	optdepends = linux-firmware: firmware images needed for some devices
 	optdepends = scx-scheds: to use sched-ext schedulers
 	optdepends = wireless-regdb: to set the correct wireless channels of your country
@@ -65,7 +65,7 @@ pkgname = linux-mulios-generic
 	replaces = virtualbox-guest-modules-arch
 	replaces = wireguard-arch
 
-pkgname = linux-mulios-generic-headers
+pkgname = linux-mulios-gen-headers
 	pkgdesc = Headers and scripts for building modules for the MuliOS generic Linux kernel
 	depends = binutils
 	depends = glibc
