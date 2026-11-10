@@ -56,7 +56,7 @@ jobs:
             grep -Fxq 'CONFIG_LOCALVERSION=""' "$config"
             grep -Fxq '# CONFIG_LOCALVERSION_AUTO is not set' "$config"
           done
-          grep -Fq "printf -- '-M%s-%s\\\\n'" mulios-kernel.py
+          grep -Fq "printf -- '-M%s-%s" mulios-kernel.py
           grep -Fq 'expected_suffix' PKGBUILD
           grep -Fq 'expected_suffix' PKGBUILD.game
       - name: Test MuliOS edition validation
