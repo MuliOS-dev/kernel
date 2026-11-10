@@ -12,8 +12,8 @@ EDITIONS = {
     "code": ("CONFIG_MULIOS_CODE", "COD"),
     "ai": ("CONFIG_MULIOS_AI", "AI"),
     "study": ("CONFIG_MULIOS_STU", "STU"),
-    "privacy": ("CONFIG_MULIOS_PRV", "PRV"),
-    "server": ("CONFIG_MULIOS_SERV", "SERV"),
+    "privacy": ("CONFIG_MULIOS_PRV", "PRI"),
+    "server": ("CONFIG_MULIOS_SERV", "SRV"),
 }
 SYMBOLS = tuple(value[0] for value in EDITIONS.values())
 COMMON_REQUIRED = (
