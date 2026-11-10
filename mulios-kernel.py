@@ -89,7 +89,11 @@ if [ -f include/config/auto.conf ]; then
         else
             release_date=$(date -u +%y.%m)
         fi
-        printf -- '-M%s-%s\n' "$release_date" "$mulios_edition"
+        if [ -z "${KERNELVERSION:-}" ]; then
+            echo "setlocalversion: KERNELVERSION is empty; cannot build a MuliOS release" >&2
+            exit 1
+        fi
+        printf -- '%s-M%s-%s\n' "$KERNELVERSION" "$release_date" "$mulios_edition"
         exit 0
     fi
 fi
