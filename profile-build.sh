@@ -6,11 +6,11 @@ PROFILE="${1:-}"
 case "$PROFILE" in
     gen) CONFIG_PROFILE=generic; EDITION=gen; SUFFIX=GEN ;;
     gam) CONFIG_PROFILE=game; EDITION=game; SUFFIX=GAM ;;
-    code) CONFIG_PROFILE=code; EDITION=code; SUFFIX=CODE ;;
+    code) CONFIG_PROFILE=code; EDITION=code; SUFFIX=COD ;;
     ai) CONFIG_PROFILE=ai; EDITION=ai; SUFFIX=AI ;;
     stu) CONFIG_PROFILE=study; EDITION=study; SUFFIX=STU ;;
-    prv) CONFIG_PROFILE=privacy; EDITION=privacy; SUFFIX=PRV ;;
-    serv) CONFIG_PROFILE=server; EDITION=server; SUFFIX=SERV ;;
+    prv) CONFIG_PROFILE=privacy; EDITION=privacy; SUFFIX=PRI ;;
+    serv) CONFIG_PROFILE=server; EDITION=server; SUFFIX=SRV ;;
     *) echo "Usage: $0 <gen|gam|code|ai|stu|prv|serv>" >&2; exit 2 ;;
 esac
 
