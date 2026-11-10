@@ -14,7 +14,7 @@ config MULIOS_GAME
 	bool "Gaming (GAM)"
 
 config MULIOS_CODE
-	bool "Development (CODE)"
+	bool "Development (COD)"
 
 config MULIOS_AI
 	bool "Artificial Intelligence (AI)"
@@ -23,9 +23,9 @@ config MULIOS_STU
 	bool "Study / Laptop (STU)"
 
 config MULIOS_PRV
-	bool "Privacy (PRV)"
+	bool "Privacy (PRI)"
 
 config MULIOS_SERV
-	bool "Server (SERV)"
+	bool "Server (SRV)"
 
 endchoice
