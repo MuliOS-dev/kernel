@@ -89,7 +89,7 @@ if [ -f include/config/auto.conf ]; then
         else
             release_date=$(date -u +%y.%m)
         fi
-        printf 'M%s.%s\n' "$release_date" "$mulios_edition"
+        printf -- '-M%s-%s\n' "$release_date" "$mulios_edition"
         exit 0
     fi
 fi
