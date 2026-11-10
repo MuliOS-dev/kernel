@@ -9,7 +9,7 @@ import sys
 EDITIONS = {
     "gen": ("CONFIG_MULIOS_GEN", "GEN"),
     "game": ("CONFIG_MULIOS_GAME", "GAM"),
-    "code": ("CONFIG_MULIOS_CODE", "CODE"),
+    "code": ("CONFIG_MULIOS_CODE", "COD"),
     "ai": ("CONFIG_MULIOS_AI", "AI"),
     "study": ("CONFIG_MULIOS_STU", "STU"),
     "privacy": ("CONFIG_MULIOS_PRV", "PRV"),
@@ -70,9 +70,9 @@ RELEASE_BRANCH = r'''# MuliOS release identity: upstream version remains availab
 if [ -f include/config/auto.conf ]; then
     mulios_edition=
     for pair in CONFIG_MULIOS_GEN:GEN CONFIG_MULIOS_GAME:GAM \
-        CONFIG_MULIOS_CODE:CODE CONFIG_MULIOS_AI:AI \
-        CONFIG_MULIOS_STU:STU CONFIG_MULIOS_PRV:PRV \
-        CONFIG_MULIOS_SERV:SERV; do
+        CONFIG_MULIOS_CODE:COD CONFIG_MULIOS_AI:AI \
+        CONFIG_MULIOS_STU:STU CONFIG_MULIOS_PRV:PRI \
+        CONFIG_MULIOS_SERV:SRV; do
         symbol=${pair%%:*}
         suffix=${pair#*:}
         if grep -q "^${symbol}=y$" include/config/auto.conf; then
