@@ -48,8 +48,19 @@ jobs:
           for recipe in PKGBUILD PKGBUILD.game; do
             grep -Fq 'DEPMOD=/usr/bin/depmod modules_install' "$recipe"
             grep -Fq 'rm -f -- "$modulesdir/build"' "$recipe"
-            grep -Fq 'does not match package $pkgbase' "$recipe"
+            grep -Fq 'does not match MuliOS edition $edition' "$recipe"
           done
+      - name: Verify release naming across profiles
+        run: |
+          for config in build/configs/*.config; do
+            grep -Fxq 'CONFIG_LOCALVERSION=""' "$config"
+            grep -Fxq '# CONFIG_LOCALVERSION_AUTO is not set' "$config"
+          done
+          grep -Fq "printf -- '-M%s-%s\\\\n'" mulios-kernel.py
+          grep -Fq 'expected_suffix' PKGBUILD
+          grep -Fq 'expected_suffix' PKGBUILD.game
+      - name: Test MuliOS edition validation
+        run: bash test-config-validation.sh
       - name: Verify vendored MShield wiring
         run: |
           test -f vendor/mshield/tools/integrate_kernel.py
