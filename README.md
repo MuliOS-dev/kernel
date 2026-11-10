@@ -8,7 +8,7 @@ MuliOS Kernel provides profile-specific Linux kernel configurations and Arch Lin
 
 ## Kernel editions and release identity
 
-MuliOS release IDs retain the upstream Linux version and use `-MYY.MM-SUFFIX`. The upstream Linux version is retained in the kernel release. The year and month are generated in UTC from `SOURCE_DATE_EPOCH` when supplied and otherwise from the release build date. The resulting `uname -r` and `/lib/modules` identity is `<upstream-version>-M<YY>.<MM>-<PROFILE>`, for example `7.2.3-M26.11-GEN`. The same value is recorded in `/usr/share/mulios-kernels/*.release`. The seven profile suffixes are `GEN`, `GAM`, `CODE`, `AI`, `STU`, `PRV`, and `SERV`.
+MuliOS release IDs retain the upstream Linux version and use `-MYY.MM-SUFFIX`. The upstream Linux version is retained in the kernel release. The year and month are generated in UTC from `SOURCE_DATE_EPOCH` when supplied and otherwise from the release build date. The resulting `uname -r` and `/lib/modules` identity is `<upstream-version>-M<YY>.<MM>-<PROFILE>`, for example `7.2.3-M26.11-GEN`. The same value is recorded in `/usr/share/mulios-kernels/*.release`. The seven profile suffixes are `GEN`, `GAM`, `COD`, `AI`, `STU`, `PRI`, and `SRV`.
 
 The edition choice is defined in [Kconfig.mulios](Kconfig.mulios). Generic is the interactive Kconfig default; profile builds explicitly select their edition. Saved configs are validated before `olddefconfig`, since Kconfig choices may normalize conflicting values. The validator reports `ERROR: Conflicting MuliOS Kernel.` with the conflicting editions.
 
@@ -20,11 +20,11 @@ Package bases are `linux-mulios-gen`, `linux-mulios-gam`, `linux-mulios-code`, `
 | --- | --- | --- |
 | **GEN** | Everyday desktop use and broad compatibility | Broad driver and filesystem support, balanced `schedutil`, 300 Hz tick |
 | **GAM** | Gaming and latency-sensitive desktop workloads | 1000 Hz tick, performance CPUFreq default, responsive scheduling, broad GPU and peripheral support |
-| **CODE** | Development, builds, and virtualization | Kernel debug information, KVM/vhost modules, BPF, cgroups, namespaces, and containers |
+| **COD** | Development, builds, and virtualization | Kernel debug information, KVM/vhost modules, BPF, cgroups, namespaces, and containers |
 | **AI** | AI training, inference, and development | Performance CPUFreq default, NUMA, huge-page facilities, PCIe/DMA/GPU interfaces; THP stays opt-in |
 | **STU** | Study, browsing, and laptops | `schedutil`, 300 Hz tick, PCIe ASPM power-save default, ACPI, Intel/AMD P-state and laptop power-management drivers |
-| **PRV** | Systems prioritizing kernel hardening | Strict MShield read policy, restricted debugfs, disabled kexec/hibernation, memory initialization hardening |
-| **SERV** | Server and infrastructure workloads | NUMA, KVM/vhost, networking scale support, 250 Hz tick, cgroups/namespaces and server storage |
+| **PRI** | Systems prioritizing kernel hardening | Strict MShield read policy, restricted debugfs, disabled kexec/hibernation, memory initialization hardening |
+| **SRV** | Server and infrastructure workloads | NUMA, KVM/vhost, networking scale support, 250 Hz tick, cgroups/namespaces and server storage |
 
 Profiles are configuration starting points, not performance guarantees. Actual results depend on hardware, drivers, workload, userspace configuration, and kernel version.
 
