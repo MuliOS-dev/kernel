@@ -186,13 +186,13 @@ def configure_config(path: Path, edition: str) -> None:
             seen.add(found)
             line = f"{found}=y" if found == expected else f"# {found} is not set"
         if line.startswith("CONFIG_LOCALVERSION="):
-            line = 'CONFIG_LOCALVERSION=""'
+            line = 'CONFIG_LOCALVERSION="-MUniversal"'
         output.append(line)
     for symbol in SYMBOLS:
         if symbol not in seen:
             output.append(f"{symbol}=y" if symbol == expected else f"# {symbol} is not set")
     if not any(line.startswith("CONFIG_LOCALVERSION=") for line in output):
-        output.append('CONFIG_LOCALVERSION=""')
+        output.append('CONFIG_LOCALVERSION="-MUniversal"')
     path.write_text("\n".join(output) + "\n", encoding="utf-8")
 
 
