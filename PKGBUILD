@@ -120,7 +120,7 @@ prepare() {
   make olddefconfig
   python3 "$mulios_tool" validate --config .config --edition "$edition"
 
-  grep -q '^CONFIG_SECURITY=y
+  grep -q '^CONFIG_SECURITY=y' .config || {
     echo "Error: CONFIG_SECURITY is not enabled" >&2
     return 1
   }
