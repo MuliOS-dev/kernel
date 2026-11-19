@@ -1,9 +1,9 @@
 # Maintainer: MuliOS Developers
 
-pkgbase=linux-mulios-gen
+pkgbase=linux-mulios
 pkgver=7.2.3.arch1
-pkgrel=6
-pkgdesc='MuliOS generic Linux'
+pkgrel=7
+pkgdesc='MuliOS universal Linux'
 url='https://github.com/MuliOS-dev/kernel'
 arch=(
   x86_64
@@ -92,27 +92,9 @@ prepare() {
   echo "Setting config..."
   cp ../config.$CARCH .config
 
-  local edition
-  case "$pkgbase" in
-    linux-mulios-gen|linux-mulios-gen-*) edition=gen ;;
-    linux-mulios-gam|linux-mulios-gam-*) edition=game ;;
-    linux-mulios-code|linux-mulios-code-*) edition=code ;;
-    linux-mulios-ai|linux-mulios-ai-*) edition=ai ;;
-    linux-mulios-stu|linux-mulios-stu-*) edition=study ;;
-    linux-mulios-prv|linux-mulios-prv-*) edition=privacy ;;
-    linux-mulios-serv|linux-mulios-serv-*) edition=server ;;
-    *) echo "Error: unsupported MuliOS kernel package base: $pkgbase" >&2; return 1 ;;
-  esac
+  local edition=gen
   local mulios_tool="$startdir/mulios-kernel.py"
-  [[ -f "$mulios_tool" ]] || {
-    echo "Error: MuliOS kernel tooling is missing: $mulios_tool" >&2
-    return 1
-  }
-
-  # Reject stale conflicting edition values before Kconfig's choice can normalize them.
-  if grep -Eq '^(# )?CONFIG_MULIOS_(GEN|GAME|CODE|AI|STU|PRV|SERV)(=| is not set$)' .config; then
-    python3 "$mulios_tool" validate --config .config --edition "$edition"
-  fi
+  [[ -f "$mulios_tool" ]] || { echo "Error: missing MuliOS kernel tooling" >&2; return 1; }
   python3 "$mulios_tool" configure --config .config --edition "$edition"
   python3 "$mulios_tool" install --kernel-src "$PWD" --kconfig "$startdir/Kconfig.mulios"
 
@@ -210,7 +192,23 @@ _package() {
     VIRTUALBOX-GUEST-MODULES
     WIREGUARD-MODULE
   )
+  conflicts=(
+    linux-mulios-gen
+    linux-mulios-gam
+    linux-mulios-code
+    linux-mulios-ai
+    linux-mulios-stu
+    linux-mulios-prv
+    linux-mulios-serv
+  )
   replaces=(
+    linux-mulios-gen
+    linux-mulios-gam
+    linux-mulios-code
+    linux-mulios-ai
+    linux-mulios-stu
+    linux-mulios-prv
+    linux-mulios-serv
     virtualbox-guest-modules-arch
     wireguard-arch
   )
@@ -250,6 +248,24 @@ _package-headers() {
     zstd
   )
   provides=(LINUX-HEADERS)
+  conflicts=(
+    linux-mulios-gen-headers
+    linux-mulios-gam-headers
+    linux-mulios-code-headers
+    linux-mulios-ai-headers
+    linux-mulios-stu-headers
+    linux-mulios-prv-headers
+    linux-mulios-serv-headers
+  )
+  replaces=(
+    linux-mulios-gen-headers
+    linux-mulios-gam-headers
+    linux-mulios-code-headers
+    linux-mulios-ai-headers
+    linux-mulios-stu-headers
+    linux-mulios-prv-headers
+    linux-mulios-serv-headers
+  )
 
   cd $_srcname
   local builddir="$pkgdir/usr/lib/modules/$(<version)/build"
@@ -348,9 +364,18 @@ _package-headers() {
   ln -sr "$builddir" "$pkgdir/usr/src/$pkgbase"
 }
 
+_package-profiles() {
+  pkgdesc="Runtime workload profiles for the MuliOS universal kernel"
+  depends=(python systemd)
+  install -Dm755 "$startdir/mulios-profile.py" "$pkgdir/usr/bin/mulios-profile"
+  install -Dm644 "$startdir/systemd/mulios-profile.service" \
+    "$pkgdir/usr/lib/systemd/system/mulios-profile.service"
+}
+
 pkgname=(
   "$pkgbase"
   "$pkgbase-headers"
+  "$pkgbase-profiles"
 )
 for _p in "${pkgname[@]}"; do
   eval "package_$_p() {

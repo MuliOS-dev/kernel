@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply the selected MuliOS workload profile
+After=systemd-sysctl.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mulios-profile apply casual --boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
