@@ -118,7 +118,6 @@ prepare() {
   python3 "$mshield_src/tools/integrate_kernel.py" configure --config .config
   rm -f include/config/auto.conf include/config/auto.conf.cmd
   make olddefconfig
-  python3 "$mshield_src/tools/integrate_kernel.py" configure --config .config
   python3 "$mulios_tool" validate --config .config --edition "$edition"
 
   grep -q '^CONFIG_SECURITY=y
