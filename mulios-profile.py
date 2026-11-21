@@ -57,6 +57,16 @@ PROFILES = {
     "custom": {},
 }
 
+PROFILE_DESCRIPTIONS = {
+    "gaming": "Favors lower swap pressure and faster writeback thresholds for interactive, latency-sensitive workloads.",
+    "code": "Balances memory reclaim and writeback for development tools, builds, and virtual machines.",
+    "ai": "Keeps swap pressure low while using balanced cache reclaim for compute and data workloads.",
+    "study": "Uses balanced memory reclaim and writeback behavior for browsing, documents, and laptop use.",
+    "privacy": "Restricts kernel log, address, performance-counter, and cross-process inspection access where supported.",
+    "casual": "Uses balanced memory reclaim, writeback, and cache pressure for everyday workloads.",
+    "custom": "Applies the validated runtime sysctl values stored in the custom profile.",
+}
+
 LIMITS = {
     "vm.swappiness": (0, 200),
     "vm.dirty_background_ratio": (0, 100),
@@ -185,6 +195,9 @@ def main() -> int:
     show = commands.add_parser("show")
     show.add_argument("profile", choices=PROFILES)
 
+    describe = commands.add_parser("describe")
+    describe.add_argument("profile", choices=PROFILES)
+
     apply = commands.add_parser("apply")
     apply.add_argument("profile", choices=PROFILES)
     apply.add_argument("--dry-run", action="store_true")
@@ -200,6 +213,8 @@ def main() -> int:
         elif args.command == "show":
             settings = read_custom() if args.profile == "custom" else PROFILES[args.profile]
             print(json.dumps(settings, indent=2, sort_keys=True))
+        elif args.command == "describe":
+            print(PROFILE_DESCRIPTIONS[args.profile])
         elif args.command == "apply":
             if args.boot:
                 active = read_json(ACTIVE_FILE, {"profile": "casual"})

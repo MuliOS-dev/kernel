@@ -20,6 +20,10 @@ class ProfileTests(unittest.TestCase):
         for settings in profile.PROFILES.values():
             profile.validate(settings)
 
+    def test_every_supported_profile_has_a_description(self):
+        self.assertEqual(set(profile.PROFILE_DESCRIPTIONS), set(profile.PROFILES))
+        self.assertTrue(all(text.strip() for text in profile.PROFILE_DESCRIPTIONS.values()))
+
     def test_unknown_setting_is_rejected(self):
         with self.assertRaises(profile.ProfileError):
             profile.validate({"kernel.unknown": "1"})

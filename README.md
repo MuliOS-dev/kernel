@@ -38,6 +38,6 @@ sudo mulios-profile custom --set vm.swappiness=25 --set vm.dirty_ratio=20
 sudo mulios-profile apply custom
 ```
 
-The current profile engine changes validated runtime sysctl parameters only. Linux Kconfig `y/m/n` options are compile-time settings: changing built-in/module/disabled requires updating the shared config and rebuilding this same kernel package. A graphical Kconfig editor and safe rebuild workflow are still to be implemented.
+The profile engine changes validated runtime sysctl parameters only. Linux Kconfig `y/m/n` options are compile-time settings and cannot change in a running kernel. MuliOS Settings reads the installed Kconfig definitions, validates a separate saved configuration with Kconfiglib, and builds this same universal kernel package. It preserves MShield and shared hardware support and does not reboot automatically.
 
 MShield remains integrated in the universal kernel. Privacy applies additional runtime restrictions where supported; this is not a substitute for a full MAC policy or security audit.

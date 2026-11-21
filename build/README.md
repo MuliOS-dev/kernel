@@ -2,7 +2,7 @@
 
 MuliOS builds one shared x86_64 kernel. Gaming, Code, AI, Study, Privacy, Casual and Custom are runtime profiles, not separate kernel builds.
 
-Build once from the repository root on Arch Linux: `makepkg -s`.
+Build on Arch Linux from the repository root with `makepkg -s`. The build produces `linux-mulios`, `linux-mulios-headers`, and `linux-mulios-profiles`.
 
 Enable boot-time profile application and select a preset:
 
@@ -10,7 +10,6 @@ Enable boot-time profile application and select a preset:
 sudo systemctl enable --now mulios-profile.service
 sudo mulios-profile list
 sudo mulios-profile apply gaming
-sudo reboot
 ```
 
 Custom runtime sysctls are allowlisted and range-checked:
@@ -21,4 +20,4 @@ sudo mulios-profile apply custom
 mulios-profile apply gaming --dry-run
 ```
 
-Kconfig `y/m/n` changes require rebuilding the universal kernel. The runtime manager does not pretend compile-time options can be changed after boot; a graphical Kconfig editor and rebuild workflow remain future work.
+MuliOS Settings uses the installed kernel's Kconfig files and Kconfiglib to validate saved compile-time changes. It builds this same universal package and leaves the current installed kernel in place if a build or package installation fails. Runtime workload profiles never trigger a kernel rebuild.
