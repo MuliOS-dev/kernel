@@ -41,3 +41,10 @@ sudo mulios-profile apply custom
 The profile engine changes validated runtime sysctl parameters only. Linux Kconfig `y/m/n` options are compile-time settings and cannot change in a running kernel. MuliOS Settings reads the installed Kconfig definitions, validates a separate saved configuration with Kconfiglib, and builds this same universal kernel package. It preserves MShield and shared hardware support and does not reboot automatically.
 
 MShield remains integrated in the universal kernel. Privacy applies additional runtime restrictions where supported; this is not a substitute for a full MAC policy or security audit.
+
+
+## NVIDIA and external kernel modules
+
+The kernel package installs its matching `linux-mulios-headers` package as a required dependency. This keeps the exact build tree and `Module.symvers` available at `/usr/lib/modules/$(uname -r)/build`, so DKMS drivers such as NVIDIA's `nvidia-open-dkms` can compile against the running MuliOS kernel after driver installation.
+
+NVIDIA's kernel modules are out-of-tree DKMS modules; they are not built into the Linux kernel itself. Install the matching NVIDIA userspace/DKMS packages separately. The open kernel-module flavor supports Turing and newer GPUs; older GPUs require a compatible proprietary legacy driver branch.

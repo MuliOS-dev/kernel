@@ -1,7 +1,7 @@
 pkgbase = linux-mulios
 	pkgdesc = MuliOS universal Linux
 	pkgver = 7.2.3.arch1
-	pkgrel = 8
+	pkgrel = 9
 	url = https://github.com/MuliOS-dev/kernel
 	arch = x86_64
 	license = GPL-2.0-only
@@ -54,7 +54,7 @@ pkgname = linux-mulios
 	depends = coreutils
 	depends = initramfs
 	depends = kmod
-	optdepends = linux-mulios-headers: headers and scripts for building modules
+	depends = linux-mulios-headers
 	optdepends = linux-firmware: firmware images needed for some devices
 	optdepends = scx-scheds: to use sched-ext schedulers
 	optdepends = wireless-regdb: to set the correct wireless channels of your country

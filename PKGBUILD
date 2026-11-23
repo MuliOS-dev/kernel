@@ -2,7 +2,7 @@
 
 pkgbase=linux-mulios
 pkgver=7.2.3.arch1
-pkgrel=8
+pkgrel=9
 pkgdesc='MuliOS universal Linux'
 url='https://github.com/MuliOS-dev/kernel'
 arch=(
@@ -158,9 +158,9 @@ _package() {
     coreutils
     initramfs
     kmod
+    "$pkgbase-headers"
   )
   optdepends=(
-    "$pkgbase-headers: headers and scripts for building modules"
     'linux-firmware: firmware images needed for some devices'
     'scx-scheds: to use sched-ext schedulers'
     'wireless-regdb: to set the correct wireless channels of your country'

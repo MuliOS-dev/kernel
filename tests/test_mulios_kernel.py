@@ -11,6 +11,8 @@ spec.loader.exec_module(kernel)
 BASE_CONFIG = [
     "CONFIG_SECURITY=y",
     "CONFIG_SECURITY_MSHIELD=y",
+    "CONFIG_MODULES=y",
+    "CONFIG_DRM_KMS_HELPER=y",
     'CONFIG_LSM="landlock,lockdown,yama,mshield,integrity,bpf"',
     "CONFIG_PCI=y", "CONFIG_USB=y", "CONFIG_NET=y", "CONFIG_BLOCK=y",
     "CONFIG_SCSI=y", "CONFIG_DRM=y", "CONFIG_EXT4_FS=y", "CONFIG_BTRFS_FS=y",
@@ -35,6 +37,14 @@ class UniversalKernelTests(unittest.TestCase):
             self.assertIn('CONFIG_LOCALVERSION=""', lines)
             self.assertFalse(any(line.startswith("CONFIG_MULIOS_GEN=") for line in lines))
             kernel.validate_config(config)
+
+    def test_nvidia_dkms_kernel_support_is_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / ".config"
+            lines = [line for line in BASE_CONFIG if line != "CONFIG_MODULES=y"] + ["CONFIG_MULIOS_UNIVERSAL=y"]
+            self.write_config(config, lines)
+            with self.assertRaisesRegex(kernel.ConfigError, "NVIDIA DKMS build support requires CONFIG_MODULES=y"):
+                kernel.validate_config(config)
 
     def test_mshield_is_required(self):
         with tempfile.TemporaryDirectory() as directory:

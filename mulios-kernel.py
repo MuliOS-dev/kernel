@@ -17,6 +17,11 @@ LEGACY_SYMBOLS = (
     "CONFIG_MULIOS_PRV",
     "CONFIG_MULIOS_SERV",
 )
+NVIDIA_DKMS_REQUIRED = (
+    "CONFIG_MODULES",
+    "CONFIG_DRM",
+    "CONFIG_DRM_KMS_HELPER",
+)
 COMMON_REQUIRED = (
     "CONFIG_PCI",
     "CONFIG_USB",
@@ -87,6 +92,9 @@ def validate_config(path: Path) -> None:
         if value_of(lines, symbol) == "y":
             raise ConfigError(f"ERROR: legacy edition selector {symbol} must not be enabled.")
 
+    for symbol in NVIDIA_DKMS_REQUIRED:
+        if value_of(lines, symbol) != "y":
+            raise ConfigError(f"ERROR: NVIDIA DKMS build support requires {symbol}=y.")
     for symbol in COMMON_REQUIRED:
         if value_of(lines, symbol) != "y":
             raise ConfigError(f"ERROR: shared hardware/filesystem support {symbol}=y is required.")
