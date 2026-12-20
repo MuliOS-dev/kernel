@@ -351,6 +351,8 @@ _package-profiles() {
   pkgdesc="Runtime workload profiles for the MuliOS universal kernel"
   depends=(python systemd)
   install -Dm755 "$startdir/mulios-profile.py" "$pkgdir/usr/bin/mulios-profile"
+  install -Dm644 "$startdir/profile-schema.json" \
+    "$pkgdir/usr/share/mulios-profile/profile-schema.json"
   install -Dm644 "$startdir/systemd/mulios-profile.service" \
     "$pkgdir/usr/lib/systemd/system/mulios-profile.service"
 
@@ -362,6 +364,7 @@ _package-profiles() {
   install -m644 "$startdir/config.x86_64" "$builder/config.x86_64"
   install -m644 "$startdir/mulios-kernel.py" "$builder/mulios-kernel.py"
   install -m644 "$startdir/mulios-profile.py" "$builder/mulios-profile.py"
+  install -m644 "$startdir/profile-schema.json" "$builder/profile-schema.json"
   install -m644 "$startdir/systemd/mulios-profile.service" "$builder/systemd/mulios-profile.service"
   cp -a "$startdir/vendor/mshield/." "$builder/vendor/mshield/"
 }

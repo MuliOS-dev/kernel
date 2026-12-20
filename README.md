@@ -6,15 +6,18 @@ MuliOS builds one universal Linux kernel and applies workload profiles at runtim
 
 ## One kernel, seven profiles
 
-All profiles use the same kernel binary and module set.
+All profiles use the same kernel binary and module set. Profile definitions and
+validated key ranges live in [`profile-schema.json`](profile-schema.json)
+(state schema version 1). Values are policy choices, not benchmarked performance
+claims.
 
 | Profile | Purpose |
 | --- | --- |
-| Gaming Focused | Gaming and latency-sensitive desktop workloads |
-| Code | Development, compilation and virtualization |
-| AI | AI training, inference and compute |
-| Study | Study, browsing and laptop power efficiency |
-| Privacy | More restrictive kernel information and ptrace defaults |
+| Gaming | Latency-sensitive desktop and gaming workloads |
+| Code | Development, compilation, containers, and virtual machines |
+| AI | AI training, inference, and compute workloads |
+| Study | Study, browsing, and laptop power efficiency |
+| Privacy | Restrictive kernel information and ptrace defaults |
 | Casual | Balanced everyday desktop use |
 | Custom | User-defined supported runtime settings |
 
@@ -23,25 +26,95 @@ Build once on Arch Linux with `makepkg -s`. The packages are `linux-mulios`, `li
 After installation:
 
 ```bash
-sudo systemctl enable --now mulios-profile.service
-sudo mulios-profile list
 sudo mulios-profile apply gaming
-sudo reboot
+sudo systemctl enable --now mulios-profile.service
 ```
 
-The last selected profile is saved and reapplied at boot. Preview changes with `mulios-profile apply gaming --dry-run`.
+The service runs `mulios-profile apply --boot`, which reapplies the saved active
+profile. With no saved state, `--boot` applies `casual`. Preview changes with
+`mulios-profile apply gaming --dry-run` or `mulios-profile diff gaming`.
+`mulios-profile apply casual` checks availability first and skips unsupported
+kernel knobs with a warning.
+
+### Runtime keys
+
+The engine supports these validated keys (see `profile-schema.json` for
+ranges, defaults, rationale, and required kernel symbols):
+
+- Sysctl: `vm.swappiness`, `vm.dirty_background_ratio`, `vm.dirty_ratio`,
+  `vm.vfs_cache_pressure`, `vm.max_map_count`, `vm.compaction_proactiveness`,
+  `net.core.busy_poll`, `kernel.dmesg_restrict`, `kernel.kptr_restrict`,
+  `kernel.perf_event_paranoid`, `kernel.yama.ptrace_scope`, and
+  `kernel.split_lock_mitigate`.
+- Sysfs: `cpu.epp` (`energy_performance_preference`), `pcie.aspm`
+  (`pcie_aspm/parameters/policy`), and `zswap.enabled`.
+
+`kernel.split_lock_mitigate` stays at the safe default `1` in all presets and is
+available only to custom profiles because `0` can hide unstable or slow legacy
+code.
+
+Runtime sysfs keys are applied through sysfs and are not written to the sysctl
+file. If a CPU does not advertise the requested energy-performance preference,
+the key is reported as unavailable and skipped. MuliOS does not change kernel
+configuration at runtime.
+
+### State, baseline, and recovery
+
+State is stored under `/etc/mulios-profile/`:
+
+- `active.json`: active profile, applied keys, persistent baseline restorations,
+  and kernel release.
+- `baseline.json`: runtime values captured before the first apply, with
+  provenance (`source`, `sources`, `kernel_release`, `captured_at`).
+- `custom.json`: validated custom profile values.
+
+`apply` writes only the current profile keys (plus persistent non-default
+baseline restorations) to `/etc/sysctl.d/90-mulios-profile.conf`. Switching
+profiles restores keys that the previous profile changed. The baseline never
+captures values written by MuliOS: managed keys fall back to schema defaults
+when provenance is not trustworthy. After a kernel release change, the next
+apply re-captures the baseline and carries trusted previous baseline values.
+
+Legacy v0 state files are migrated in place and kept as `*.v0.bak`. Existing
+installs can inspect and manage state without root:
+
+```bash
+mulios-profile doctor
+mulios-profile diff ai
+mulios-profile export > profile-state.json
+sudo mulios-profile import profile-state.json --dry-run
+sudo mulios-profile import profile-state.json
+sudo mulios-profile reset
+```
+
+`reset` restores baseline runtime values and removes the managed sysctl file;
+`doctor` reports missing kernel symbols, unavailable keys, conflicting sysctl
+files, tuned/gamemode configuration, the profile service state, and MShield/LSM
+status. `doctor` requires no root access.
 
 Custom runtime settings:
 
 ```bash
 sudo mulios-profile custom --set vm.swappiness=25 --set vm.dirty_ratio=20
+sudo mulios-profile custom --set kernel.split_lock_mitigate=0
+sudo mulios-profile custom --unset kernel.split_lock_mitigate
 sudo mulios-profile apply custom
 ```
 
-The profile engine changes validated runtime sysctl parameters only. Linux Kconfig `y/m/n` options are compile-time settings and cannot change in a running kernel. MuliOS Settings reads the installed Kconfig definitions, validates a separate saved configuration with Kconfiglib, and builds this same universal kernel package. It preserves MShield and shared hardware support and does not reboot automatically.
+`custom` settings are validated against the schema; invalid keys, values, or
+ranges exit with status 2.
 
-MShield remains integrated in the universal kernel. Privacy applies additional runtime restrictions where supported; this is not a substitute for a full MAC policy or security audit.
+The profile engine changes validated runtime sysctl and sysfs parameters only.
+Linux Kconfig `y/m/n` options are compile-time settings and cannot change in a
+running kernel. MuliOS Settings reads the installed Kconfig definitions,
+validates a separate saved configuration with Kconfiglib, and builds this same
+universal kernel package. It preserves MShield and shared hardware support and
+does not reboot automatically.
 
+MShield remains integrated in the universal kernel. Privacy applies additional
+runtime restrictions where supported; this is not a substitute for a full MAC
+policy or security audit. SELinux is compiled in the kernel configuration but is
+not selected by `CONFIG_LSM`, and MuliOS ships no SELinux policy.
 
 ## NVIDIA and external kernel modules
 
