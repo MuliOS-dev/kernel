@@ -39,6 +39,66 @@ def _schema_candidates() -> list[Path]:
     return candidates
 
 
+PACKAGE_NAME_RE = re.compile(r"^[a-z0-9@._+-]+$")
+SERVICE_UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
+GROUP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def _validate_name_list(value, field: str, pattern: re.Pattern) -> None:
+    if not isinstance(value, list):
+        raise ProfileError(f"{field} must be a list")
+    seen = set()
+    for item in value:
+        if not isinstance(item, str) or not pattern.fullmatch(item):
+            raise ProfileError(f"invalid name in {field}: {item!r}")
+        if item in seen:
+            raise ProfileError(f"duplicate name in {field}: {item}")
+        seen.add(item)
+
+
+def _validate_profile_manifest(name: str, profile: dict) -> None:
+    for field in ("packages", "aur_packages", "services", "optional_groups"):
+        if field not in profile:
+            raise ProfileError(f"profile {name} is missing manifest field {field}")
+    _validate_name_list(profile["packages"], f"{name}.packages", PACKAGE_NAME_RE)
+    _validate_name_list(
+        profile["aur_packages"], f"{name}.aur_packages", PACKAGE_NAME_RE
+    )
+    _validate_name_list(profile["services"], f"{name}.services", SERVICE_UNIT_RE)
+    overlap = set(profile["packages"]) & set(profile["aur_packages"])
+    if overlap:
+        raise ProfileError(
+            f"profile {name} lists packages in both repo and AUR lists: "
+            + ", ".join(sorted(overlap))
+        )
+    groups = profile["optional_groups"]
+    if not isinstance(groups, dict):
+        raise ProfileError(f"profile {name} optional_groups must be an object")
+    all_group_packages = set()
+    for group, packages in groups.items():
+        if not isinstance(group, str) or not GROUP_NAME_RE.fullmatch(group):
+            raise ProfileError(f"profile {name} has invalid optional group: {group!r}")
+        _validate_name_list(
+            packages, f"{name}.optional_groups.{group}", PACKAGE_NAME_RE
+        )
+        for package in packages:
+            if package in profile["packages"] or package in profile["aur_packages"]:
+                raise ProfileError(
+                    f"profile {name} package {package} is both default and optional"
+                )
+            if package in all_group_packages:
+                raise ProfileError(
+                    f"profile {name} package {package} is in more than one optional group"
+                )
+            all_group_packages.add(package)
+    if name == "custom" and (
+        profile["packages"] or profile["aur_packages"] or profile["services"] or groups
+    ):
+        raise ProfileError(
+            "custom profile must not define packages, AUR packages, services, or groups"
+        )
+
+
 def _validate_schema_document(schema: dict) -> dict:
     if not isinstance(schema, dict):
         raise ProfileError("profile schema must be a JSON object")
@@ -84,6 +144,7 @@ def _validate_schema_document(schema: dict) -> dict:
             raise ProfileError(f"profile {name} has no settings object")
         if name != "custom":
             _validate_settings(profile["settings"], keys)
+        _validate_profile_manifest(name, profile)
     return schema
 
 
@@ -758,7 +819,171 @@ class Engine:
                 lines.append(f"{key} = {value}\n")
         return "".join(lines)
 
-    def apply(self, profile: str, dry_run: bool = False, boot: bool = False) -> dict:
+    def _manifest(self, profile: str) -> dict:
+        preset = self.profiles[profile]
+        return {
+            "packages": list(preset.get("packages", [])),
+            "aur_packages": list(preset.get("aur_packages", [])),
+            "services": list(preset.get("services", [])),
+            "optional_groups": {
+                name: list(packages)
+                for name, packages in preset.get("optional_groups", {}).items()
+            },
+        }
+
+    def resolve_groups(
+        self, profile: str, groups: list[str] | None
+    ) -> tuple[list[str], list[str]]:
+        if profile not in self.profiles:
+            raise ProfileError(f"unknown profile: {profile}")
+        optional = self._manifest(profile)["optional_groups"]
+        selected: list[str] = []
+        for name in groups or []:
+            if name == "all":
+                for group in optional:
+                    if group not in selected:
+                        selected.append(group)
+                continue
+            if name not in optional:
+                raise ProfileError(f"unknown optional group for {profile}: {name}")
+            if name not in selected:
+                selected.append(name)
+        packages: list[str] = []
+        for name in selected:
+            for package in optional[name]:
+                if package not in packages:
+                    packages.append(package)
+        return selected, packages
+
+    def _package_service_plan(
+        self, profile: str, previous_profile: str, groups: list[str] | None
+    ) -> dict:
+        manifest = self._manifest(profile)
+        selected, group_packages = self.resolve_groups(profile, groups)
+        repo = list(manifest["packages"])
+        for package in group_packages:
+            if package not in repo:
+                repo.append(package)
+        enable = list(manifest["services"])
+        previous_services = (
+            self._manifest(previous_profile)["services"]
+            if previous_profile in self.profiles
+            else []
+        )
+        disable = [service for service in previous_services if service not in enable]
+        return {
+            "repo": repo,
+            "aur": list(manifest["aur_packages"]),
+            "enable": enable,
+            "disable": disable,
+            "selected_groups": selected,
+            "optional_groups": manifest["optional_groups"],
+        }
+
+    def _print_apply_plan(
+        self,
+        profile: str,
+        plan: dict,
+        *,
+        boot: bool,
+        no_packages: bool,
+        no_services: bool,
+    ) -> None:
+        print(f"Profile plan: {profile}")
+        package_suffix = ""
+        if boot:
+            package_suffix = " (skipped: boot apply)"
+        elif no_packages:
+            package_suffix = " (skipped: --no-packages)"
+        if plan["repo"]:
+            print("Packages to install: " + " ".join(plan["repo"]) + package_suffix)
+        if plan["aur"]:
+            print(
+                "AUR packages (not installed automatically): " + " ".join(plan["aur"])
+            )
+        if plan["optional_groups"]:
+            groups_text = ", ".join(
+                f"{name} ({' '.join(packages) or 'empty'})"
+                for name, packages in plan["optional_groups"].items()
+            )
+            selected_text = ", ".join(plan["selected_groups"]) or "none"
+            print(f"Optional groups: {groups_text}; selected: {selected_text}")
+        service_suffix = ""
+        if boot:
+            service_suffix = " (skipped: boot apply)"
+        elif no_services:
+            service_suffix = " (skipped: --no-services)"
+        if plan["enable"]:
+            print("Services to enable: " + " ".join(plan["enable"]) + service_suffix)
+        if plan["disable"]:
+            print("Services to disable: " + " ".join(plan["disable"]) + service_suffix)
+        if not (plan["repo"] or plan["aur"] or plan["enable"] or plan["disable"]):
+            print("No package or service changes")
+
+    def _apply_packages(self, packages: list[str]) -> None:
+        if not packages:
+            return
+        pacman = Path(self.pacman_bin)
+        if not pacman.is_file():
+            print(
+                "Package installation skipped: pacman not found; install after boot: "
+                "sudo pacman -S --needed " + " ".join(packages),
+                file=sys.stderr,
+            )
+            return
+        try:
+            result = subprocess.run(
+                [str(pacman), "-S", "--needed", "--noconfirm", *packages],
+                check=False,
+            )
+        except OSError as exc:
+            print(
+                f"Package installation skipped: {exc}; install after boot: "
+                "sudo pacman -S --needed " + " ".join(packages),
+                file=sys.stderr,
+            )
+            return
+        if result.returncode != 0:
+            print(
+                "Package installation did not complete (offline or repository error); "
+                "profile settings were applied. Install after boot: "
+                "sudo pacman -S --needed " + " ".join(packages),
+                file=sys.stderr,
+            )
+
+    def _apply_services(self, enable: list[str], disable: list[str]) -> None:
+        if not enable and not disable:
+            return
+        systemctl = Path(self.systemctl_bin)
+        if not systemctl.is_file():
+            print("Service changes skipped: systemctl not found", file=sys.stderr)
+            return
+        for action, services in (("disable", disable), ("enable", enable)):
+            if not services:
+                continue
+            try:
+                result = subprocess.run(
+                    [str(systemctl), action, "--now", *services], check=False
+                )
+            except OSError as exc:
+                print(f"Service changes ({action}) skipped: {exc}", file=sys.stderr)
+                continue
+            if result.returncode != 0:
+                print(
+                    f"Service changes ({action}) did not complete for: "
+                    + " ".join(services),
+                    file=sys.stderr,
+                )
+
+    def apply(
+        self,
+        profile: str,
+        dry_run: bool = False,
+        boot: bool = False,
+        no_packages: bool = False,
+        no_services: bool = False,
+        groups: list[str] | None = None,
+    ) -> dict:
         if profile not in self.profiles:
             raise ProfileError(f"unknown profile: {profile}")
         if not dry_run and os.geteuid() != 0:
@@ -767,6 +992,9 @@ class Engine:
         active = self.load_active(write=not dry_run)
         baseline = self.load_baseline(write=not dry_run)
         baseline, _ = self._rebaseline_if_needed(baseline, active, write=not dry_run)
+        plan = self._package_service_plan(
+            profile, active.get("profile", PROFILE_NONE), groups
+        )
         available, available_restore, available_overrides, unavailable = (
             self._build_plan(profile, active, baseline, overrides)
         )
@@ -790,11 +1018,26 @@ class Engine:
                     print(f"# sysfs: {key} = {value}")
             if unavailable:
                 print("# Unavailable: " + ", ".join(sorted(unavailable)))
+            self._print_apply_plan(
+                profile,
+                plan,
+                boot=boot,
+                no_packages=no_packages,
+                no_services=no_services,
+            )
             return {
                 "profile": profile,
                 "available": available,
                 "unavailable": unavailable,
+                "plan": plan,
             }
+        self._print_apply_plan(
+            profile,
+            plan,
+            boot=boot,
+            no_packages=no_packages,
+            no_services=no_services,
+        )
         self.write_atomic(self.sysctl_file, config)
         for key, value in sorted(available.items()):
             self._write_runtime_key(key, value)
@@ -817,14 +1060,29 @@ class Engine:
             "updated_at": _now(),
         }
         self.write_atomic(self.active_file, _json_text(active_state))
+        if not boot and not no_packages:
+            self._apply_packages(plan["repo"])
+        if not boot and not no_services:
+            self._apply_services(plan["enable"], plan["disable"])
         print(f"Applied MuliOS {profile} profile" + (" at boot" if boot else ""))
-        return {"profile": profile, "available": available, "unavailable": unavailable}
+        return {
+            "profile": profile,
+            "available": available,
+            "unavailable": unavailable,
+            "plan": plan,
+        }
 
     def reset(self, dry_run: bool = False) -> dict:
         if not dry_run and os.geteuid() != 0:
             raise ProfileError("resetting a profile requires root")
         baseline = self.load_baseline(write=not dry_run)
         active = self.load_active(write=not dry_run)
+        previous_profile = active.get("profile", PROFILE_NONE)
+        previous_services = (
+            self._manifest(previous_profile)["services"]
+            if previous_profile in self.profiles
+            else []
+        )
         restore_entries: dict[str, str] = {}
         if baseline:
             for key in baseline.get("values", {}):
@@ -837,12 +1095,14 @@ class Engine:
                     restore_entries[key] = value
         if dry_run:
             print("Reset MuliOS profile (dry run)")
-            print(f"Active profile: {active.get('profile', PROFILE_NONE)}")
+            print(f"Active profile: {previous_profile}")
             for key, value in sorted(restore_entries.items()):
                 print(f"restore {key} = {value}")
+            if previous_services:
+                print("Services to disable: " + " ".join(previous_services))
             if self.sysctl_file.exists():
                 print(f"remove {self.sysctl_file}")
-            return {"restore": restore_entries}
+            return {"restore": restore_entries, "disable_services": previous_services}
         if baseline:
             for key, value in sorted(baseline.get("values", {}).items()):
                 self._write_runtime_key(key, value)
@@ -859,10 +1119,8 @@ class Engine:
             "updated_at": _now(),
         }
         self.write_atomic(self.active_file, _json_text(active_state))
-        if self.root == Path("/") and Path(self.sysctl_bin).is_file():
-            # Runtime values were restored directly; sysctl -p would re-read an
-            # already removed file, so no subprocess is required here.
-            pass
+        if previous_services:
+            self._apply_services([], previous_services)
         print("Reset MuliOS profile")
         return {"restore": restore_entries}
 
@@ -895,6 +1153,240 @@ class Engine:
                 suffix = f" {unit}" if unit else ""
                 lines.append(f"{key}: {before} -> {after}{suffix}")
         return lines
+
+    # -- preview and status ------------------------------------------------
+    def preview(self, profile: str, groups: list[str] | None = None) -> dict:
+        if profile not in self.profiles:
+            raise ProfileError(f"unknown profile: {profile}")
+        overrides = self._custom_or_profile_settings(profile, write=False)
+        active = self.load_active(write=False)
+        baseline = self.load_baseline(write=False)
+        baseline_needs_rebaseline = bool(
+            baseline and baseline.get("kernel_release") != self.kernel_release
+        )
+        if baseline is None:
+            baseline = self.capture_baseline(
+                previous=None, active=active, reason="preview"
+            )
+        elif baseline_needs_rebaseline:
+            baseline = self.capture_baseline(
+                previous=baseline, active=active, reason="preview-rebaseline"
+            )
+        selected_groups, group_packages = self.resolve_groups(profile, groups)
+        manifest = self._manifest(profile)
+        repo_packages = list(manifest["packages"])
+        for package in group_packages:
+            if package not in repo_packages:
+                repo_packages.append(package)
+        previous_profile = active.get("profile", PROFILE_NONE)
+        previous_services = (
+            self._manifest(previous_profile)["services"]
+            if previous_profile in self.profiles
+            else []
+        )
+        enable_services = list(manifest["services"])
+        disable_services = [
+            service for service in previous_services if service not in enable_services
+        ]
+        previous_applied = active.get("applied", {})
+        previous_restore = active.get("restore", {})
+        keys = sorted(set(previous_applied) | set(previous_restore) | set(overrides))
+        sysctl_changes = []
+        sysfs_changes = []
+        unavailable = []
+        for key in keys:
+            spec = self.keys[key]
+            current = self.read_key(key)
+            if current is None:
+                current = previous_applied.get(key, "unavailable")
+            if key in overrides:
+                proposed = overrides[key]
+            elif key in previous_restore:
+                proposed = previous_restore[key]
+            else:
+                proposed = self._baseline_scalar(baseline, key) or current
+            ok, reason = self._probe_key(key, proposed)
+            if not ok:
+                unavailable.append({"key": key, "reason": reason, "proposed": proposed})
+            if current != proposed:
+                change = {
+                    "key": key,
+                    "kind": spec["kind"],
+                    "current": current,
+                    "proposed": proposed,
+                    "unit": spec.get("unit", ""),
+                    "available": ok,
+                }
+                if not ok:
+                    change["reason"] = reason
+                if spec["kind"] == "sysctl":
+                    sysctl_changes.append(change)
+                else:
+                    sysfs_changes.append(change)
+        conflicts = self._conflicting_sysctl_files()
+        conflicting_keys = sorted(
+            {key for found in conflicts.values() for key in found}
+        )
+        warnings = []
+        if unavailable:
+            warnings.append(
+                "Unavailable on this kernel: "
+                + ", ".join(item["key"] for item in unavailable)
+            )
+        if manifest["aur_packages"]:
+            warnings.append(
+                "AUR packages are not installed automatically; install manually: "
+                + " ".join(manifest["aur_packages"])
+            )
+        if conflicting_keys:
+            warnings.append(
+                "Other sysctl files also define managed keys: "
+                + ", ".join(conflicting_keys)
+            )
+        optional_groups = {
+            name: list(packages)
+            for name, packages in manifest["optional_groups"].items()
+        }
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "profile": profile,
+            "name": PROFILE_NAMES.get(profile, profile),
+            "description": self.profiles[profile]["description"],
+            "settings": overrides,
+            "changes": {"sysctl": sysctl_changes, "sysfs": sysfs_changes},
+            "unavailable": unavailable,
+            "conflicts": conflicts,
+            "packages": {
+                "repo": repo_packages,
+                "aur": list(manifest["aur_packages"]),
+                "optional_groups": optional_groups,
+                "selected_groups": selected_groups,
+                "group_packages": group_packages,
+            },
+            "services": {
+                "enable": enable_services,
+                "disable": disable_services,
+            },
+            "cost": {
+                "repo_packages": len(repo_packages),
+                "aur_packages": len(manifest["aur_packages"]),
+                "services": len(enable_services),
+                "groups_selected": len(selected_groups),
+                "download_size": "unknown",
+                "note": "Package download size is resolved by pacman at install time; no size is estimated here.",
+            },
+            "removal_policy": "No packages are removed when switching profiles; previous profile services are disabled when they are not part of the new profile.",
+            "warnings": warnings,
+            "baseline": {
+                "kernel_release": baseline.get("kernel_release"),
+                "needs_rebaseline": baseline_needs_rebaseline
+                or baseline.get("kernel_release") != self.kernel_release,
+                "source": baseline.get("source"),
+            },
+        }
+
+    def preview_text(self, data: dict) -> str:
+        lines = [
+            f"Profile: {data['profile']} ({data['name']})",
+            data["description"],
+            "Runtime changes:",
+        ]
+        changes = data["changes"]["sysctl"] + data["changes"]["sysfs"]
+        if not changes:
+            lines.append("  no runtime setting changes")
+        for change in changes:
+            suffix = f" {change['unit']}" if change["unit"] else ""
+            note = ""
+            if not change["available"]:
+                note = f" [unavailable: {change.get('reason', 'not supported')}]"
+            lines.append(
+                f"  {change['key']}: {change['current']} -> "
+                f"{change['proposed']}{suffix}{note}"
+            )
+        packages = data["packages"]
+        lines.append("Packages (repo): " + (" ".join(packages["repo"]) or "none"))
+        lines.append("Packages (AUR, manual): " + (" ".join(packages["aur"]) or "none"))
+        if packages["optional_groups"]:
+            lines.append(
+                "Optional groups: "
+                + ", ".join(
+                    f"{name} ({' '.join(items) or 'empty'})"
+                    for name, items in packages["optional_groups"].items()
+                )
+            )
+        lines.append(
+            "Services to enable: " + (" ".join(data["services"]["enable"]) or "none")
+        )
+        lines.append(
+            "Services to disable: " + (" ".join(data["services"]["disable"]) or "none")
+        )
+        lines.append(
+            f"Cost: {data['cost']['repo_packages']} repo packages, "
+            f"{data['cost']['aur_packages']} AUR packages, "
+            f"{data['cost']['services']} services; download size {data['cost']['download_size']}"
+        )
+        lines.append(f"Removal policy: {data['removal_policy']}")
+        if data["warnings"]:
+            lines.append("Warnings:")
+            for warning in data["warnings"]:
+                lines.append(f"  {warning}")
+        return "\n".join(lines)
+
+    def status_data(self) -> dict:
+        info = self.collect_doctor()
+        current = {}
+        for key in self.keys:
+            value = self.read_key(key)
+            if value is not None:
+                current[key] = value
+        active = info["active"]
+        baseline = info["baseline"]
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "active_profile": active.get("profile", PROFILE_NONE),
+            "kernel_release": info["kernel_release"],
+            "target_kernel": info["target_kernel"],
+            "applied": active.get("applied", {}),
+            "restore": active.get("restore", {}),
+            "current": current,
+            "baseline": baseline,
+            "needs_rebaseline": bool(
+                baseline and baseline.get("kernel_release") != self.kernel_release
+            ),
+            "state_files": info["state_files"],
+            "kernel_config": {
+                "path": info["config_path"],
+                "available": bool(info["config_path"]),
+            },
+            "unavailable_keys": info["unavailable"],
+            "conflicts": info["conflicts"],
+            "mshield": info["mshield"],
+            "service": info["service"],
+            "profiles": list(self.profiles),
+            "custom_keys": info["custom_keys"],
+        }
+
+    def status_text(self, data: dict) -> str:
+        lines = [
+            f"Active profile: {data['active_profile']}",
+            f"Kernel: {data['kernel_release']}",
+            f"Applied keys: {len(data['applied'])}; restore keys: {len(data['restore'])}",
+        ]
+        baseline = data["baseline"]
+        if baseline:
+            lines.append(
+                f"Baseline: kernel {baseline.get('kernel_release') or 'unknown'}, "
+                f"source {baseline.get('source')}"
+            )
+        else:
+            lines.append("Baseline: not captured")
+        if data["needs_rebaseline"]:
+            lines.append("Rebaseline needed: yes (kernel release changed)")
+        lines.append(
+            "Unavailable keys: " + (", ".join(data["unavailable_keys"]) or "none")
+        )
+        lines.append(f"Profile service: {data['service']}")
+        return "\n".join(lines)
 
     # -- custom ------------------------------------------------------------
     def set_custom(self, items: list[str], unset: list[str] | None = None) -> int:
@@ -968,7 +1460,7 @@ class Engine:
         self.write_atomic(self.custom_file, _json_text(custom))
         self.write_atomic(self.active_file, _json_text(active))
         if apply_active and active.get("profile") != PROFILE_NONE:
-            self.apply(active["profile"])
+            self.apply(active["profile"], no_packages=True, no_services=True)
         print("Imported MuliOS profile state")
         return {"active": active, "baseline": baseline, "custom": custom}
 
@@ -1345,6 +1837,17 @@ def main(argv: list[str] | None = None) -> int:
     apply_parser.add_argument("profile", nargs="?", choices=PROFILES)
     apply_parser.add_argument("--dry-run", action="store_true")
     apply_parser.add_argument("--boot", action="store_true")
+    apply_parser.add_argument("--no-packages", action="store_true")
+    apply_parser.add_argument("--no-services", action="store_true")
+    apply_parser.add_argument("--group", action="append", default=[], metavar="NAME")
+
+    preview = commands.add_parser("preview")
+    preview.add_argument("profile", choices=PROFILES)
+    preview.add_argument("--json", action="store_true")
+    preview.add_argument("--group", action="append", default=[], metavar="NAME")
+
+    status = commands.add_parser("status")
+    status.add_argument("--json", action="store_true")
 
     custom = commands.add_parser("custom")
     custom.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
@@ -1395,7 +1898,26 @@ def main(argv: list[str] | None = None) -> int:
                 profile = args.profile
                 if profile is None:
                     parser.error("apply requires a profile unless --boot is used")
-            engine.apply(profile, dry_run=args.dry_run, boot=args.boot)
+            engine.apply(
+                profile,
+                dry_run=args.dry_run,
+                boot=args.boot,
+                no_packages=args.no_packages,
+                no_services=args.no_services,
+                groups=args.group,
+            )
+        elif args.command == "preview":
+            data = engine.preview(args.profile, args.group)
+            if args.json:
+                print(json.dumps(data, indent=2, sort_keys=True))
+            else:
+                print(engine.preview_text(data))
+        elif args.command == "status":
+            data = engine.status_data()
+            if args.json:
+                print(json.dumps(data, indent=2, sort_keys=True))
+            else:
+                print(engine.status_text(data))
         elif args.command == "custom":
             engine.set_custom(args.set, unset=args.unset)
         elif args.command == "reset":

@@ -230,6 +230,13 @@
         "net.core.busy_poll": "50",
         "cpu.epp": "performance",
         "pcie.aspm": "performance"
+      },
+      "packages": ["steam", "gamemode", "mangohud", "lutris", "wine", "vulkan-tools"],
+      "aur_packages": ["protonup-qt"],
+      "services": [],
+      "optional_groups": {
+        "streaming": ["obs-studio"],
+        "32bit": ["lib32-gamemode", "lib32-mangohud"]
       }
     },
     "code": {
@@ -242,6 +249,12 @@
         "vm.vfs_cache_pressure": "100",
         "vm.max_map_count": "1048576",
         "cpu.epp": "balance_performance"
+      },
+      "packages": ["base-devel", "git", "docker"],
+      "aur_packages": [],
+      "services": ["docker.service"],
+      "optional_groups": {
+        "containers": ["podman", "buildah"]
       }
     },
     "ai": {
@@ -255,6 +268,14 @@
         "vm.max_map_count": "1048576",
         "cpu.epp": "performance",
         "pcie.aspm": "performance"
+      },
+      "packages": ["python", "python-pip", "python-virtualenv", "python-numpy"],
+      "aur_packages": [],
+      "services": [],
+      "optional_groups": {
+        "amd": ["rocm-hip-sdk", "rocm-opencl-runtime"],
+        "nvidia": ["cuda", "cudnn"],
+        "jupyter": ["jupyterlab", "ipython"]
       }
     },
     "study": {
@@ -267,11 +288,15 @@
         "vm.vfs_cache_pressure": "100",
         "cpu.epp": "balance_power",
         "pcie.aspm": "powersave"
-      }
+      },
+      "packages": ["libreoffice-fresh", "zotero"],
+      "aur_packages": [],
+      "services": [],
+      "optional_groups": {}
     },
     "privacy": {
       "name": "Privacy",
-      "description": "Restricts kernel log, address, performance-counter, and cross-process inspection access where supported.",
+      "description": "Restricts kernel log, address, performance-counter, and cross-process inspection access, and selects firewall and DNS proxy packages where supported.",
       "settings": {
         "vm.swappiness": "60",
         "kernel.dmesg_restrict": "1",
@@ -279,6 +304,12 @@
         "kernel.perf_event_paranoid": "3",
         "kernel.yama.ptrace_scope": "1",
         "cpu.epp": "balance_power"
+      },
+      "packages": ["firewalld", "dnscrypt-proxy"],
+      "aur_packages": [],
+      "services": ["firewalld.service", "dnscrypt-proxy.service"],
+      "optional_groups": {
+        "tor": ["tor", "torbrowser-launcher"]
       }
     },
     "casual": {
@@ -290,12 +321,20 @@
         "vm.dirty_ratio": "20",
         "vm.vfs_cache_pressure": "100",
         "cpu.epp": "balance_performance"
-      }
+      },
+      "packages": [],
+      "aur_packages": [],
+      "services": [],
+      "optional_groups": {}
     },
     "custom": {
       "name": "Custom",
       "description": "Applies validated runtime values stored in the custom profile.",
       "settings": {},
+      "packages": [],
+      "aur_packages": [],
+      "services": [],
+      "optional_groups": {},
       "user_defined": true
     }
   }
