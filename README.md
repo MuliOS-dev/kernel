@@ -83,13 +83,20 @@ never removed. Services from the previous profile are disabled and the new
 profile services are enabled with `systemctl` when `apply` is called explicitly.
 
 `--no-packages`, `--no-services`, and `--no-scheduler` skip those steps.
-`apply --boot` (the systemd service path) always skips package installation and
-service changes; it still reapplies the profile scheduler selection best-effort
-through `scxctl` when scx_ext tooling is installed. The installer applies the
-profile live with `--no-packages --no-services --no-scheduler`, then installs
-repo packages inside the target chroot after copy when the network is
-available; offline installs log a clear message with the command to run after
-first boot.
+`apply --boot` (the systemd service path) skips package installation and
+service changes; it still reapplies the profile scheduler selection
+best-effort through `scxctl` when `sched_ext` tooling is installed, and keeps
+the confirmed scheduler separate from the profile target when switching is
+unavailable. The installer does not apply the profile on the live ISO: it
+writes target `/etc/mulios-profile/active.json` with the selected profile and
+`pending: true` (`source: installer`), excludes live profile state and the live
+managed sysctl file from the copy, and enables `mulios-profile.service` in the
+target. On first boot the service runs `apply --boot`, which captures the
+baseline on the installed system before applying runtime settings. The
+installer installs repo packages inside the target chroot after copy when the
+network is available; offline installs log a clear message with the command to
+run after first boot. Package and service steps record pending actions on
+failure instead of silently pretending they completed.
 
 Gaming does not enable `gamemoded.service` system-wide: the gamemode package
 ships a user unit that is D-Bus activated on demand. Privacy installs and
@@ -110,15 +117,16 @@ Profiles select an optional sched_ext scheduler in `profile-schema.json`:
 | Code, AI, Study, Casual | `scx_bpfland` | `scxctl switch --sched bpfland --mode auto` |
 | Privacy, Custom | kernel default (EEVDF) | `scxctl stop` when leaving a scheduler profile |
 
-`apply` records the selected scheduler in `active.json` and calls `scxctl`
-through `scx_loader` D-Bus. The optional group `sched_ext` installs `scx-scheds`
-and `scx-tools`; select it with `--group sched_ext` (or `--group all`). If
-`scxctl` is not installed, the switch fails, or the service is unavailable, the
-engine prints a warning, keeps the profile runtime settings, and leaves or
-returns to the kernel default EEVDF scheduler; an explicit switch failure
-attempts `scxctl stop`. `mulios-profile reset` stops an active sched_ext
-scheduler. Scheduler switching never compiles a kernel module and does not
-change kernel configuration.
+`apply` records the confirmed scheduler in `active.json` (`scheduler`) and the
+profile target separately (`scheduler_target`), and calls `scxctl` through
+`scx_loader` D-Bus (best-effort enabling `scx_loader.service` when available).
+The optional group `sched_ext` installs `scx-scheds` and `scx-tools`; select it
+with `--group sched_ext` (or `--group all`). If `scxctl` is not installed, the
+switch fails, or the service is unavailable, the engine prints a warning, keeps
+the profile runtime settings, and leaves or returns to the kernel default EEVDF
+scheduler; an explicit switch failure attempts `scxctl stop`. `mulios-profile
+reset` stops an active sched_ext scheduler. Scheduler switching never compiles a
+kernel module and does not change kernel configuration.
 
 Gaming installs `/usr/share/gamemode/gamemode.ini` with `[custom]` `start` and
 `end` hooks that call `/usr/lib/mulios/gamemode-hook start|end` with
@@ -140,7 +148,9 @@ sched_ext schedulers.
 State is stored under `/etc/mulios-profile/`:
 
 - `active.json`: active profile, applied keys, persistent baseline restorations,
-  selected scheduler, and kernel release.
+  confirmed scheduler and target scheduler, selected optional groups, pending
+  first-boot state, pending package/service actions, state source, and kernel
+  release.
 - `baseline.json`: runtime values captured before the first apply, with
   provenance (`source`, `sources`, `kernel_release`, `captured_at`).
 - `custom.json`: validated custom profile values.
@@ -151,13 +161,27 @@ profiles restores keys that the previous profile changed. The baseline never
 captures values written by MuliOS: managed keys fall back to schema defaults
 when provenance is not trustworthy. After a kernel release change, the next
 apply re-captures the baseline and carries trusted previous baseline values.
+The installer never writes a baseline: it writes pending target state, and the
+first-boot service captures the baseline from the installed system. Sysfs
+baseline paths are validated against the schema and must stay under `/sys`.
 
-Legacy v0 state files are migrated in place and kept as `*.v0.bak`. Existing
+Apply, reset, and import are transactional. Before changing anything they
+snapshot state files and affected runtime keys; on failure they restore the
+snapshot and attempt to restore the previous scheduler. `reset` restores only
+keys recorded in the active profile's `applied`/`restore` state and removes the
+managed sysctl file; it preserves unrelated administrator settings and is
+idempotent when no profile is active. `import` validates required `active`,
+`baseline`, and `custom` fields and rolls back on any failure.
+
+Legacy v0 state files are migrated in place and kept as `*.v0.bak`. A legacy
+MUpdate state file at `/var/lib/mupdate/profiles/active` is recognized as
+pending `legacy-mupdate` state and migrated on the next apply. Existing
 installs can inspect and manage state without root:
 
 ```bash
 mulios-profile doctor
 mulios-profile diff ai
+mulios-profile diff ai --json
 mulios-profile export > profile-state.json
 sudo mulios-profile import profile-state.json --dry-run
 sudo mulios-profile import profile-state.json
@@ -167,7 +191,8 @@ sudo mulios-profile reset
 `reset` restores baseline runtime values and removes the managed sysctl file;
 `doctor` reports missing kernel symbols, unavailable keys, conflicting sysctl
 files, tuned/gamemode configuration, the profile service state, and MShield/LSM
-status. `doctor` requires no root access.
+status. `doctor` requires no root access. `diff --json` returns structured
+changes with key, before, after, unit, kind, and description.
 
 Custom runtime settings:
 

@@ -822,6 +822,26 @@ class CliTests(ProfileTestBase):
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), "No differences")
 
+    def test_diff_cli_json_returns_structured_changes(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            self.engine.apply(
+                "gaming", no_packages=True, no_services=True, no_scheduler=True
+            )
+        code, out, _ = self.run_cli(["diff", "casual", "--json"])
+        self.assertEqual(code, 0)
+        changes = json.loads(out)
+        self.assertIsInstance(changes, list)
+        self.assertTrue(changes)
+        for change in changes:
+            self.assertIn("key", change)
+            self.assertIn("before", change)
+            self.assertIn("after", change)
+            self.assertIn("kind", change)
+            self.assertIn("description", change)
+            self.assertTrue(change["description"])
+
     def test_custom_cli_set_and_unset(self):
         code, out, _ = self.run_cli(
             [
@@ -1273,7 +1293,11 @@ class SchedulerTests(ProfileTestBase):
         self.assertIn("scxctl not found", err.getvalue())
         self.assertIn("kernel default scheduler remains active", err.getvalue())
         self.assertEqual(engine.load_active()["profile"], "gaming")
-        self.assertEqual(engine.load_active()["scheduler"], "scx_lavd")
+        self.assertIsNone(engine.load_active()["scheduler"])
+        self.assertEqual(engine.load_active()["scheduler_target"], "scx_lavd")
+        self.assertEqual(engine.status_data()["scheduler"]["active"], None)
+        self.assertEqual(engine.status_data()["scheduler"]["profile"], "scx_lavd")
+        self.assertFalse(engine.status_data()["scheduler"]["confirmed"])
         self.assertEqual(engine.read_key("vm.swappiness"), "10")
 
     def test_failed_switch_attempts_stop_fallback_and_keeps_profile(self):
@@ -1311,7 +1335,27 @@ class SchedulerTests(ProfileTestBase):
                 no_scheduler=True,
             )
         self.assertEqual(self.scxctl_calls(), [])
-        self.assertEqual(engine.load_active()["scheduler"], "scx_lavd")
+        self.assertIsNone(engine.load_active()["scheduler"])
+        self.assertEqual(engine.load_active()["scheduler_target"], "scx_lavd")
+
+    def test_no_scheduler_keeps_actual_scheduler_and_records_target(self):
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("gaming", no_packages=True, no_services=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply(
+                "casual",
+                no_packages=True,
+                no_services=True,
+                no_scheduler=True,
+            )
+        active = engine.load_active()
+        self.assertEqual(active["scheduler"], "scx_lavd")
+        self.assertEqual(active["scheduler_target"], "scx_bpfland")
+        status = engine.status_data()
+        self.assertEqual(status["scheduler"]["active"], "scx_lavd")
+        self.assertEqual(status["scheduler"]["profile"], "scx_bpfland")
+        self.assertFalse(status["scheduler"]["confirmed"])
 
     def test_boot_apply_still_applies_scheduler_without_packages(self):
         engine = self.instrument()
@@ -1477,6 +1521,442 @@ class GamemodeTests(ProfileTestBase):
             (repo / "gamemode/gamemode.ini").read_text(encoding="utf-8"),
         )
         self.assertIn("MuliOS start/end hooks", self.engine.doctor_text())
+
+
+class RegressionTests(ProfileTestBase):
+    def apply_bookkeeping(self, name, **kwargs):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            return self.engine.apply(name, **kwargs)
+
+    def test_reset_preserves_unmanaged_admin_setting(self):
+        self.apply_bookkeeping("gaming", no_packages=True, no_services=True)
+        self.write_file("proc/sys/kernel/kptr_restrict", "2\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.engine.reset()
+        self.assertEqual(self.runtime_value("kernel.kptr_restrict"), "2")
+        self.assertEqual(self.runtime_value("vm.swappiness"), "60")
+        self.assertEqual(self.runtime_value("cpu.epp"), "default")
+
+    def test_reset_is_idempotent(self):
+        self.apply_bookkeeping("gaming", no_packages=True, no_services=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.engine.reset()
+        active_before = self.read_file("etc/mulios-profile/active.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.engine.reset()
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/active.json"), active_before
+        )
+        self.assertEqual(self.runtime_value("vm.swappiness"), "60")
+
+    def test_runtime_write_failure_rolls_back_state_runtime_and_sysctl(self):
+        self.apply_bookkeeping("gaming", no_packages=True, no_services=True)
+        active_before = self.read_file("etc/mulios-profile/active.json")
+        baseline_before = self.read_file("etc/mulios-profile/baseline.json")
+        config_before = self.read_file("etc/sysctl.d/90-mulios-profile.conf")
+        original = self.engine._write_runtime_key
+        calls = []
+
+        def failing_write(key, value):
+            calls.append(key)
+            if len(calls) >= 4:
+                raise profile.ProfileError("injected write failure")
+            return original(key, value)
+
+        with mock.patch.object(
+            self.engine, "_write_runtime_key", side_effect=failing_write
+        ), self.assertRaisesRegex(profile.ProfileError, "injected write failure"):
+            self.engine.apply("casual", no_packages=True, no_services=True)
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/active.json"), active_before
+        )
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/baseline.json"), baseline_before
+        )
+        self.assertEqual(
+            self.read_file("etc/sysctl.d/90-mulios-profile.conf"), config_before
+        )
+        self.assertEqual(self.runtime_value("vm.swappiness"), "10")
+        self.assertEqual(self.runtime_value("vm.max_map_count"), "1048576")
+        self.assertEqual(self.runtime_value("cpu.epp"), "performance")
+
+    def test_reset_write_failure_rolls_back_state_runtime_and_sysctl(self):
+        self.apply_bookkeeping("gaming", no_packages=True, no_services=True)
+        active_before = self.read_file("etc/mulios-profile/active.json")
+        config_before = self.read_file("etc/sysctl.d/90-mulios-profile.conf")
+        original = self.engine._write_runtime_key
+        calls = []
+
+        def failing_write(key, value):
+            calls.append(key)
+            if len(calls) >= 2:
+                raise profile.ProfileError("injected reset failure")
+            return original(key, value)
+
+        with mock.patch.object(
+            self.engine, "_write_runtime_key", side_effect=failing_write
+        ), self.assertRaisesRegex(profile.ProfileError, "injected reset failure"):
+            self.engine.reset()
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/active.json"), active_before
+        )
+        self.assertEqual(
+            self.read_file("etc/sysctl.d/90-mulios-profile.conf"), config_before
+        )
+        self.assertEqual(self.runtime_value("vm.swappiness"), "10")
+        self.assertEqual(self.runtime_value("cpu.epp"), "performance")
+
+    def test_baseline_rejects_path_traversal_and_non_schema_paths(self):
+        self.write_file(
+            "etc/mulios-profile/baseline.json",
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "values": {},
+                    "sysfs": {"cpu.epp": {"/sys/../../etc/passwd": "performance"}},
+                }
+            ),
+        )
+        with self.assertRaisesRegex(profile.ProfileError, "escapes /sys"):
+            self.engine.load_baseline()
+        self.write_file(
+            "etc/mulios-profile/baseline.json",
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "values": {},
+                    "sysfs": {
+                        "cpu.epp": {"/sys/devices/../../etc/passwd": "performance"}
+                    },
+                }
+            ),
+        )
+        with self.assertRaises(profile.ProfileError):
+            self.engine.load_baseline()
+
+    def test_import_rolls_back_state_runtime_and_sysctl_on_failure(self):
+        self.apply_bookkeeping("casual", no_packages=True, no_services=True)
+        self.engine.set_custom(["vm.swappiness=25"])
+        active_before = self.read_file("etc/mulios-profile/active.json")
+        baseline_before = self.read_file("etc/mulios-profile/baseline.json")
+        custom_before = self.read_file("etc/mulios-profile/custom.json")
+        config_before = self.read_file("etc/sysctl.d/90-mulios-profile.conf")
+        exported = self.engine.export_state()
+        exported["active"]["profile"] = "gaming"
+        export_file = self.root / "import.json"
+        export_file.write_text(json.dumps(exported), encoding="utf-8")
+        with mock.patch.object(
+            self.engine,
+            "_write_runtime_key",
+            side_effect=profile.ProfileError("import write failed"),
+        ), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+            profile.ProfileError, "import write failed"
+        ):
+            self.engine.import_state(export_file)
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/active.json"), active_before
+        )
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/baseline.json"), baseline_before
+        )
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/custom.json"), custom_before
+        )
+        self.assertEqual(
+            self.read_file("etc/sysctl.d/90-mulios-profile.conf"), config_before
+        )
+        self.assertEqual(self.runtime_value("vm.swappiness"), "60")
+        self.assertEqual(self.runtime_value("vm.max_map_count"), "65530")
+
+    def test_import_active_none_restores_runtime_and_removes_sysctl(self):
+        self.apply_bookkeeping("gaming", no_packages=True, no_services=True)
+        exported = self.engine.export_state()
+        exported["active"] = {
+            "schema_version": 1,
+            "profile": "none",
+            "kernel_release": KERNEL_RELEASE,
+            "applied": {},
+            "restore": {},
+            "scheduler": None,
+        }
+        export_file = self.root / "none.json"
+        export_file.write_text(json.dumps(exported), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.engine.import_state(export_file)
+        self.assertEqual(self.runtime_value("vm.swappiness"), "60")
+        self.assertEqual(self.runtime_value("vm.max_map_count"), "65530")
+        self.assertEqual(self.runtime_value("cpu.epp"), "default")
+        self.assertFalse((self.root / "etc/sysctl.d/90-mulios-profile.conf").exists())
+        self.assertEqual(self.engine.load_active()["profile"], "none")
+
+    def test_import_requires_active_baseline_and_custom_fields(self):
+        for payload, field in (
+            (
+                {
+                    "schema_version": 1,
+                    "baseline": None,
+                    "custom": {"schema_version": 1, "values": {}},
+                },
+                "active",
+            ),
+            (
+                {
+                    "schema_version": 1,
+                    "active": None,
+                    "custom": {"schema_version": 1, "values": {}},
+                },
+                "baseline",
+            ),
+            ({"schema_version": 1, "active": None, "baseline": None}, "custom"),
+        ):
+            path = self.root / "missing.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(
+                profile.ProfileError, f"missing required field: {field}"
+            ):
+                self.engine.import_state(path)
+
+    def test_legacy_mupdate_profile_state_is_recognized_and_migrated(self):
+        self.write_file("var/lib/mupdate/profiles/active", "gaming\n")
+        self.write_file("var/lib/mupdate/profiles/gaming.sha", "abc123\n")
+        self.write_file("var/lib/mupdate/profiles/last-install", "2026-01-01\n")
+        active = self.engine.load_active()
+        self.assertEqual(active["profile"], "gaming")
+        self.assertEqual(active["source"], "legacy-mupdate")
+        self.assertTrue(active["pending"])
+        status = self.engine.status_data()
+        self.assertEqual(status["active_profile"], "gaming")
+        self.assertTrue(status["pending"])
+        self.apply_bookkeeping("gaming", no_packages=True, no_services=True)
+        active = self.engine.load_active()
+        self.assertEqual(active["profile"], "gaming")
+        self.assertEqual(active["source"], "apply")
+        self.assertFalse(active["pending"])
+        self.assertEqual(self.baseline()["kernel_release"], KERNEL_RELEASE)
+        self.assertEqual(self.read_file("var/lib/mupdate/profiles/active"), "gaming\n")
+
+    def test_installer_pending_selection_captures_baseline_at_first_boot(self):
+        self.write_file(
+            "etc/mulios-profile/active.json",
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "profile": "gaming",
+                    "kernel_release": None,
+                    "applied": {},
+                    "restore": {},
+                    "scheduler": None,
+                    "scheduler_target": None,
+                    "groups": [],
+                    "pending": True,
+                    "pending_actions": [],
+                    "source": "installer",
+                }
+            ),
+        )
+        self.write_file("proc/sys/vm/swappiness", "55\n")
+        self.write_file(
+            "sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference",
+            "power\n",
+        )
+        out = io.StringIO()
+        with (
+            mock.patch.object(profile, "Engine", return_value=self.engine),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = profile.main(["apply", "--boot"])
+        self.assertEqual(code, 0)
+        baseline = self.baseline()
+        self.assertEqual(baseline["source"], "first-apply")
+        self.assertEqual(baseline["kernel_release"], KERNEL_RELEASE)
+        self.assertEqual(baseline["values"]["vm.swappiness"], "55")
+        self.assertEqual(
+            baseline["sysfs"]["cpu.epp"][
+                "/sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference"
+            ],
+            "power",
+        )
+        active = self.active()
+        self.assertEqual(active["profile"], "gaming")
+        self.assertEqual(active["source"], "boot")
+        self.assertFalse(active["pending"])
+        self.assertEqual(self.runtime_value("vm.swappiness"), "10")
+        baseline_before = self.read_file("etc/mulios-profile/baseline.json")
+        with (
+            mock.patch.object(profile, "Engine", return_value=self.engine),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(profile.main(["apply", "--boot"]), 0)
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/baseline.json"), baseline_before
+        )
+
+    def test_apply_boot_accepts_explicit_profile(self):
+        with (
+            mock.patch.object(profile, "Engine", return_value=self.engine),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = profile.main(["apply", "study", "--boot"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.active()["profile"], "study")
+        self.assertEqual(self.active()["source"], "boot")
+        self.assertEqual(self.runtime_value("cpu.epp"), "balance_power")
+
+    def test_custom_invalid_set_does_not_write_state(self):
+        with self.assertRaises(profile.ProfileError):
+            self.engine.set_custom(["vm.swappiness=999"])
+        self.assertFalse((self.root / "etc/mulios-profile").exists())
+
+    def test_package_name_rejects_option_like_names(self):
+        schema = copy.deepcopy(profile.SCHEMA)
+        schema["profiles"]["gaming"]["packages"] = ["-Syu"]
+        with self.assertRaisesRegex(profile.ProfileError, "invalid name"):
+            profile._validate_schema_document(schema)
+        self.assertIsNone(profile.PACKAGE_NAME_RE.fullmatch("-Rns"))
+        self.assertIsNone(profile.PACKAGE_NAME_RE.fullmatch(".hidden"))
+        self.assertIsNotNone(profile.PACKAGE_NAME_RE.fullmatch("scx-scheds"))
+
+    def test_groups_persist_in_state_and_status(self):
+        self.apply_bookkeeping("ai", no_packages=True, no_services=True, groups=["amd"])
+        self.assertEqual(self.active()["groups"], ["amd"])
+        self.assertEqual(self.engine.status_data()["groups"], ["amd"])
+
+    def test_heterogeneous_cpu_epp_baseline_restores_each_path(self):
+        cpu1 = (
+            self.root
+            / "sys/devices/system/cpu/cpu1/cpufreq/energy_performance_preference"
+        )
+        cpu1.write_text("power\n", encoding="utf-8")
+        self.engine.set_custom(["vm.swappiness=25"])
+        self.apply_bookkeeping("gaming", no_packages=True, no_services=True)
+        self.assertEqual(cpu1.read_text(encoding="utf-8").strip(), "performance")
+        self.apply_bookkeeping("custom", no_packages=True, no_services=True)
+        self.assertEqual(
+            (
+                self.root
+                / "sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"
+            )
+            .read_text(encoding="utf-8")
+            .strip(),
+            "default",
+        )
+        self.assertEqual(cpu1.read_text(encoding="utf-8").strip(), "power")
+
+    def test_packages_install_before_scheduler_switch(self):
+        pacman_log = self.root / "pacman.log"
+        scxctl_log = self.root / "scxctl.log"
+        scxctl_path = self.root / "bin/scxctl"
+        pacman = self.fake_bin(
+            "pacman",
+            f'printf "%s\\n" "$*" >> {pacman_log}\n'
+            f"if [ ! -f '{scxctl_path}' ]; then\n"
+            f"  printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$*\" >> {scxctl_log}\\nexit 0\\n' > '{scxctl_path}'\n"
+            f"  chmod +x '{scxctl_path}'\n"
+            "fi\n"
+            "exit 0\n",
+        )
+        systemctl = self.fake_bin("systemctl", "exit 0\n")
+        engine = profile.Engine(
+            self.root,
+            kernel_release=KERNEL_RELEASE,
+            sysctl_bin=str(self.root / "bin/sysctl"),
+            systemctl_bin=str(systemctl),
+            pacman_bin=str(pacman),
+            dmesg_bin=str(self.root / "bin/dmesg"),
+            scxctl_bin=str(scxctl_path),
+        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            engine.apply("gaming", no_services=True)
+        self.assertIn("steam", pacman_log.read_text(encoding="utf-8"))
+        self.assertIn(
+            "switch --sched lavd --mode gaming",
+            scxctl_log.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(engine.load_active()["scheduler"], "scx_lavd")
+
+    def test_scx_loader_best_effort_enable_when_scxctl_present(self):
+        scxctl = self.fake_bin("scxctl", "exit 0\n")
+        systemctl_log = self.root / "systemctl.log"
+        systemctl = self.fake_bin(
+            "systemctl", f'printf "%s\\n" "$*" >> {systemctl_log}\nexit 0\n'
+        )
+        engine = profile.Engine(
+            self.root,
+            kernel_release=KERNEL_RELEASE,
+            sysctl_bin=str(self.root / "bin/sysctl"),
+            systemctl_bin=str(systemctl),
+            pacman_bin=str(self.root / "bin/pacman"),
+            dmesg_bin=str(self.root / "bin/dmesg"),
+            scxctl_bin=str(scxctl),
+        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            engine.apply("gaming", no_packages=True)
+        self.assertIn(
+            "enable --now scx_loader.service",
+            systemctl_log.read_text(encoding="utf-8"),
+        )
+
+    def test_scheduler_failure_does_not_record_unapplied_scheduler(self):
+        scxctl = self.fake_bin("scxctl", "exit 1\n")
+        engine = profile.Engine(
+            self.root,
+            kernel_release=KERNEL_RELEASE,
+            sysctl_bin=str(self.root / "bin/sysctl"),
+            systemctl_bin=str(self.root / "bin/systemctl"),
+            pacman_bin=str(self.root / "bin/pacman"),
+            dmesg_bin=str(self.root / "bin/dmesg"),
+            scxctl_bin=str(scxctl),
+        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            engine.apply("gaming", no_packages=True, no_services=True)
+        self.assertIsNone(engine.load_active()["scheduler"])
+        self.assertEqual(engine.load_active()["scheduler_target"], "scx_lavd")
+        self.assertIn(
+            "Scheduler: active kernel default (EEVDF)",
+            engine.status_text(engine.status_data()),
+        )
+
+    def test_apply_preparation_failure_restores_state_files(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            self.engine.apply(
+                "casual", no_packages=True, no_services=True, no_scheduler=True
+            )
+        baseline_path = "etc/mulios-profile/baseline.json"
+        baseline = json.loads(self.read_file(baseline_path))
+        baseline["kernel_release"] = "old-release"
+        self.write_file(baseline_path, json.dumps(baseline))
+        active_before = self.read_file("etc/mulios-profile/active.json")
+        baseline_before = self.read_file(baseline_path)
+        with (
+            mock.patch.object(
+                self.engine,
+                "_build_plan",
+                side_effect=profile.ProfileError("injected plan failure"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(profile.ProfileError, "injected plan failure"):
+                self.engine.apply(
+                    "gaming", no_packages=True, no_services=True, no_scheduler=True
+                )
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/active.json"), active_before
+        )
+        self.assertEqual(self.read_file(baseline_path), baseline_before)
 
 
 if __name__ == "__main__":

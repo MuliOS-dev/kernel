@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import gzip
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import subprocess
@@ -39,7 +41,7 @@ def _schema_candidates() -> list[Path]:
     return candidates
 
 
-PACKAGE_NAME_RE = re.compile(r"^[a-z0-9@._+-]+$")
+PACKAGE_NAME_RE = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]*$")
 SERVICE_UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
 GROUP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
@@ -162,8 +164,12 @@ def _validate_schema_document(schema: dict) -> dict:
             raise ProfileError(f"{key} has unsupported type {spec.get('type')!r}")
         if kind == "sysctl" and "." not in key:
             raise ProfileError(f"{key} is not a valid sysctl name")
-        if kind == "sysfs" and not str(spec.get("path", "")).startswith("/sys/"):
-            raise ProfileError(f"{key} must have an absolute /sys path")
+        if kind == "sysfs":
+            sysfs_pattern = str(spec.get("path", ""))
+            if not sysfs_pattern.startswith("/sys/") or any(
+                part in ("", ".", "..") for part in sysfs_pattern.split("/")[2:]
+            ):
+                raise ProfileError(f"{key} must have a clean absolute /sys path")
     for name, profile in profiles.items():
         if not isinstance(profile, dict):
             raise ProfileError(f"invalid profile {name}")
@@ -335,8 +341,30 @@ class Engine:
     def sysctl_runtime_path(self, key: str) -> Path:
         return self.root / "proc/sys" / key.replace(".", "/")
 
+    def _validate_sysfs_relative(self, key: str, relative: str) -> str:
+        if not isinstance(relative, str) or "\\" in relative:
+            raise ProfileError(f"invalid sysfs path for {key}: {relative!r}")
+        if ".." in relative.split("/"):
+            raise ProfileError(f"baseline path for {key} escapes /sys: {relative}")
+        normalized = posixpath.normpath(relative)
+        if normalized != relative or not normalized.startswith("/sys/"):
+            raise ProfileError(f"baseline path for {key} is not clean under /sys")
+        spec = self.keys[key]
+        if not fnmatch.fnmatchcase(normalized, spec["path"]):
+            raise ProfileError(
+                f"baseline path for {key} does not match schema path: {relative}"
+            )
+        return normalized
+
     def _sysfs_abs_path(self, relative: str) -> Path:
-        return self.root / relative.lstrip("/")
+        if ".." in str(relative).split("/"):
+            raise ProfileError(f"refusing unsafe sysfs path: {relative}")
+        path = self.root / str(relative).lstrip("/")
+        sys_root = (self.root / "sys").resolve(strict=False)
+        resolved = path.resolve(strict=False)
+        if resolved != sys_root and sys_root not in resolved.parents:
+            raise ProfileError(f"refusing sysfs path outside /sys: {relative}")
+        return path
 
     def _sysfs_glob(self, key: str) -> list[str]:
         spec = self.keys[key]
@@ -416,17 +444,128 @@ class Engine:
             return False, "no matching sysfs path"
         if value not in spec["values"]:
             return False, "value is not in the schema enum"
-        available = self._sysfs_available_values(key)
-        if available is not None and value not in available:
-            return (
-                False,
-                f"{value} is not supported (available: {', '.join(available)})",
-            )
-        first_text = self._read_text(self._sysfs_abs_path(paths[0])) or ""
-        tokens = [part.strip("[]") for part in first_text.split()]
-        if len(tokens) > 1 and value not in tokens:
-            return False, f"{value} is not supported (available: {', '.join(tokens)})"
+        available_basename = (
+            Path(spec["available_path"]).name if spec.get("available_path") else None
+        )
+        for relative in paths:
+            absolute = self._sysfs_abs_path(relative)
+            if available_basename:
+                available_path = absolute.parent / available_basename
+                if available_path.is_file():
+                    try:
+                        available_text = available_path.read_text(
+                            encoding="utf-8"
+                        ).strip()
+                    except OSError:
+                        available_text = ""
+                    available = [part.strip("[]") for part in available_text.split()]
+                    if available and value not in available:
+                        return (
+                            False,
+                            f"{value} is not supported (available: "
+                            + ", ".join(available)
+                            + ")",
+                        )
+            text = self._read_text(absolute) or ""
+            tokens = [part.strip("[]") for part in text.split()]
+            if len(tokens) > 1 and value not in tokens:
+                return (
+                    False,
+                    f"{value} is not supported (available: {', '.join(tokens)})",
+                )
         return True, ""
+
+    def _write_sysfs_relative(self, key: str, relative: str, value: str) -> bool:
+        relative = self._validate_sysfs_relative(key, relative)
+        if value not in self.keys[key]["values"]:
+            return False
+        path = self._sysfs_abs_path(relative)
+        if not path.exists():
+            return False
+        try:
+            path.write_text(str(value) + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise ProfileError(f"cannot write {relative}: {exc}") from exc
+        return True
+
+    def _snapshot_files(self, paths) -> dict[Path, bytes | None]:
+        snapshot: dict[Path, bytes | None] = {}
+        for path in paths:
+            try:
+                snapshot[path] = path.read_bytes() if path.is_file() else None
+            except OSError as exc:
+                raise ProfileError(f"cannot snapshot {path}: {exc}") from exc
+        return snapshot
+
+    def _state_snapshot_paths(self) -> list[Path]:
+        paths: list[Path] = [
+            self.active_file,
+            self.baseline_file,
+            self.custom_file,
+            self.sysctl_file,
+        ]
+        for base in (self.active_file, self.baseline_file, self.custom_file):
+            paths.append(base.with_name(base.name + ".v0.bak"))
+        return paths
+
+    def _restore_files(self, snapshot: dict[Path, bytes | None]) -> None:
+        for path, data in snapshot.items():
+            temporary = path.with_name(path.name + ".rollback")
+            try:
+                if data is None:
+                    if path.exists() or path.is_symlink():
+                        path.unlink()
+                    for extra in (
+                        path.with_name(path.name + ".tmp"),
+                        path.with_name(path.name + ".rollback"),
+                    ):
+                        if extra.exists() or extra.is_symlink():
+                            extra.unlink()
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    temporary.write_bytes(data)
+                    os.chmod(temporary, 0o644)
+                    temporary.replace(path)
+            except OSError:
+                pass
+
+    def _snapshot_runtime(self, keys) -> dict[str, dict[str, str | None]]:
+        snapshot: dict[str, dict[str, str | None]] = {}
+        for key in sorted(keys):
+            if key not in self.keys:
+                continue
+            spec = self.keys[key]
+            if spec["kind"] == "sysctl":
+                relative = "/proc/sys/" + key.replace(".", "/")
+                snapshot[key] = {
+                    relative: self._read_text(self.sysctl_runtime_path(key))
+                }
+            else:
+                snapshot[key] = {}
+                for relative in self._sysfs_glob(key):
+                    snapshot[key][relative] = self._read_text(
+                        self._sysfs_abs_path(relative)
+                    )
+        return snapshot
+
+    def _restore_runtime_snapshot(
+        self, snapshot: dict[str, dict[str, str | None]]
+    ) -> None:
+        for key, values in snapshot.items():
+            if key not in self.keys:
+                continue
+            spec = self.keys[key]
+            for relative, value in values.items():
+                if value is None:
+                    continue
+                try:
+                    if spec["kind"] == "sysctl":
+                        path = self.sysctl_runtime_path(key)
+                    else:
+                        path = self._sysfs_abs_path(relative)
+                    path.write_text(str(value) + "\n", encoding="utf-8")
+                except (OSError, ProfileError):
+                    pass
 
     def _probe_key(self, key: str, value: str) -> tuple[bool, str]:
         spec = self.keys[key]
@@ -459,11 +598,15 @@ class Engine:
                 raise ProfileError(f"cannot write {relative}: {exc}") from exc
         return True
 
-    def _restore_sysfs_baseline(self, baseline: dict) -> None:
+    def _restore_sysfs_baseline(self, baseline: dict, keys=None) -> None:
+        selected = set(keys) if keys is not None else None
         for key, paths in baseline.get("sysfs", {}).items():
             if key not in self.keys:
                 continue
+            if selected is not None and key not in selected:
+                continue
             for relative, value in paths.items():
+                relative = self._validate_sysfs_relative(key, relative)
                 path = self._sysfs_abs_path(relative)
                 if not path.exists():
                     continue
@@ -492,17 +635,36 @@ class Engine:
                 result[key] = value
         return result
 
+    def _empty_active(self, source: str) -> dict:
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "profile": PROFILE_NONE,
+            "kernel_release": None,
+            "applied": {},
+            "restore": {},
+            "scheduler": None,
+            "scheduler_target": None,
+            "groups": [],
+            "pending": False,
+            "pending_actions": [],
+            "source": source,
+        }
+
+    def _legacy_mupdate_profile(self) -> str | None:
+        path = self.root / "var/lib/mupdate/profiles/active"
+        try:
+            name = (
+                path.read_text(encoding="utf-8").strip().splitlines()[0].strip().lower()
+            )
+        except (FileNotFoundError, IndexError, OSError):
+            return None
+        aliases = {"generic": "casual"}
+        name = aliases.get(name, name)
+        return name if name in self.profiles else None
+
     def _normalize_active(self, raw) -> dict:
         if raw is None:
-            return {
-                "schema_version": STATE_SCHEMA_VERSION,
-                "profile": PROFILE_NONE,
-                "kernel_release": None,
-                "applied": {},
-                "restore": {},
-                "scheduler": None,
-                "source": "default",
-            }
+            return self._empty_active("default")
         if not isinstance(raw, dict):
             raise ProfileError("active state must be a JSON object")
         legacy = "schema_version" not in raw
@@ -525,15 +687,15 @@ class Engine:
                     for key, value in self._managed_sysctl_values().items()
                     if key in overrides
                 }
-            return {
-                "schema_version": STATE_SCHEMA_VERSION,
-                "profile": profile,
-                "kernel_release": None,
-                "applied": applied,
-                "restore": restore,
-                "scheduler": self.profile_scheduler(profile),
-                "source": "legacy-migration",
-            }
+            state = self._empty_active("legacy-migration")
+            state.update(
+                profile=profile,
+                applied=applied,
+                restore=restore,
+                scheduler=self.profile_scheduler(profile),
+                scheduler_target=self.profile_scheduler(profile),
+            )
+            return state
         if raw.get("schema_version") != STATE_SCHEMA_VERSION:
             raise ProfileError("unsupported active state version")
         profile = raw.get("profile", PROFILE_NONE)
@@ -546,9 +708,23 @@ class Engine:
             raise ProfileError("active state applied/restore must be objects")
         applied = _validate_settings(applied_raw, self.keys) if applied_raw else {}
         restore = _validate_settings(restore_raw, self.keys) if restore_raw else {}
+        schedulers = self.schema.get("schedulers", {})
         scheduler = raw.get("scheduler")
-        if scheduler is not None and scheduler not in self.schema.get("schedulers", {}):
+        if scheduler is not None and scheduler not in schedulers:
             raise ProfileError(f"active state has unknown scheduler: {scheduler!r}")
+        scheduler_target = raw.get("scheduler_target", scheduler)
+        if scheduler_target is not None and scheduler_target not in schedulers:
+            raise ProfileError(
+                f"active state has unknown scheduler target: {scheduler_target!r}"
+            )
+        groups = raw.get("groups", [])
+        if not isinstance(groups, list) or any(
+            not isinstance(group, str) for group in groups
+        ):
+            raise ProfileError("active state groups must be a list of strings")
+        pending_actions = raw.get("pending_actions", [])
+        if not isinstance(pending_actions, list):
+            raise ProfileError("active state pending_actions must be a list")
         return {
             "schema_version": STATE_SCHEMA_VERSION,
             "profile": profile,
@@ -556,6 +732,10 @@ class Engine:
             "applied": applied,
             "restore": restore,
             "scheduler": scheduler,
+            "scheduler_target": scheduler_target,
+            "groups": list(groups),
+            "pending": bool(raw.get("pending", False)),
+            "pending_actions": pending_actions,
             "source": raw.get("source", "state"),
             "updated_at": raw.get("updated_at"),
         }
@@ -563,6 +743,17 @@ class Engine:
     def load_active(self, write: bool = False) -> dict:
         raw = self._read_json(self.active_file, None)
         if raw is None:
+            legacy_profile = self._legacy_mupdate_profile()
+            if legacy_profile is not None:
+                state = self._empty_active("legacy-mupdate")
+                state.update(
+                    profile=legacy_profile,
+                    pending=True,
+                    scheduler_target=self.profile_scheduler(legacy_profile),
+                )
+                if write:
+                    self.write_atomic(self.active_file, _json_text(state))
+                return state
             return self._normalize_active(None)
         legacy = isinstance(raw, dict) and "schema_version" not in raw
         active = self._normalize_active(raw)
@@ -644,11 +835,10 @@ class Engine:
                 raise ProfileError(f"baseline sysfs key {key} must map paths to values")
             clean_paths = {}
             for relative, value in paths.items():
-                if not str(relative).startswith("/sys/"):
-                    raise ProfileError(f"baseline path for {key} is not under /sys")
+                clean_relative = self._validate_sysfs_relative(key, relative)
                 if str(value) not in spec["values"]:
                     raise ProfileError(f"baseline value for {key} is invalid: {value}")
-                clean_paths[str(relative)] = str(value)
+                clean_paths[clean_relative] = str(value)
             sysfs[key] = clean_paths
         sources = raw.get("sources", {})
         if not isinstance(sources, dict):
@@ -685,7 +875,10 @@ class Engine:
         managed_sysctl = self._managed_sysctl_values()
         applied_keys = set(active.get("applied", {}))
         managed_all = set(applied_keys)
-        if not self.active_file.is_file() and managed_sysctl:
+        if (
+            not self.active_file.is_file()
+            or active.get("source") in ("legacy-mupdate", "installer")
+        ) and managed_sysctl:
             managed_all |= set(managed_sysctl)
 
         def previous_is_trustworthy(source: str | None) -> bool:
@@ -828,33 +1021,127 @@ class Engine:
 
     def _build_plan(
         self, profile: str, active: dict, baseline: dict, overrides: dict
-    ) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[str]]:
+    ) -> tuple[
+        dict[str, str],
+        dict[str, str],
+        dict[str, str],
+        dict[str, dict[str, str]],
+        list[str],
+    ]:
         previous_applied = active.get("applied", {})
         previous_restore = active.get("restore", {})
-        restore: dict[str, str] = {}
-        if active.get("profile") != PROFILE_NONE:
-            for key in list(previous_applied) + list(previous_restore):
-                if key in overrides or key in restore:
-                    continue
-                value = self._baseline_scalar(baseline, key)
-                if value is not None:
-                    restore[key] = value
-        all_entries = {**restore, **overrides}
-        available: dict[str, str] = {}
+        restore_sysctl: dict[str, str] = {}
+        restore_sysfs: dict[str, dict[str, str]] = {}
         unavailable: list[str] = []
-        for key, value in sorted(all_entries.items()):
+        if active.get("profile") != PROFILE_NONE:
+            for key in sorted(set(previous_applied) | set(previous_restore)):
+                if key in overrides:
+                    continue
+                spec = self.keys[key]
+                if spec["kind"] == "sysctl":
+                    value = (baseline or {}).get("values", {}).get(key) or spec[
+                        "default"
+                    ]
+                    try:
+                        value = _validate_settings({key: value}, self.keys)[key]
+                    except ProfileError:
+                        value = spec["default"]
+                    ok, _ = self._probe_key(key, value)
+                    if ok:
+                        restore_sysctl[key] = value
+                    else:
+                        unavailable.append(key)
+                else:
+                    paths = (baseline or {}).get("sysfs", {}).get(key, {})
+                    clean_paths: dict[str, str] = {}
+                    if isinstance(paths, dict):
+                        for relative, value in sorted(paths.items()):
+                            try:
+                                relative = self._validate_sysfs_relative(key, relative)
+                            except ProfileError:
+                                continue
+                            if str(value) not in spec["values"]:
+                                continue
+                            if self._sysfs_abs_path(relative).exists():
+                                clean_paths[relative] = str(value)
+                    if clean_paths:
+                        restore_sysfs[key] = clean_paths
+        available_overrides: dict[str, str] = {}
+        for key, value in sorted(overrides.items()):
             ok, _ = self._probe_key(key, value)
             if ok:
-                available[key] = value
+                available_overrides[key] = value
             else:
                 unavailable.append(key)
-        available_restore = {
-            key: value for key, value in restore.items() if key in available
+        persistent_restore = {
+            key: value
+            for key, value in restore_sysctl.items()
+            if value != self.keys[key]["default"]
         }
-        available_overrides = {
-            key: value for key, value in overrides.items() if key in available
-        }
-        return available, available_restore, available_overrides, unavailable
+        available = dict(restore_sysctl)
+        available.update(available_overrides)
+        for key, paths in restore_sysfs.items():
+            available[key] = next(iter(paths.values()))
+        return (
+            available,
+            persistent_restore,
+            available_overrides,
+            restore_sysfs,
+            sorted(set(unavailable)),
+        )
+
+    def _reset_plan(self, active: dict, baseline: dict | None) -> tuple[
+        dict[str, str],
+        dict[str, dict[str, str]],
+        dict[str, str],
+    ]:
+        applied = active.get("applied", {}) or {}
+        restore = active.get("restore", {}) or {}
+        sysctl_entries: dict[str, str] = {}
+        sysfs_entries: dict[str, dict[str, str]] = {}
+        display: dict[str, str] = {}
+        for key in sorted(set(applied) | set(restore)):
+            if key not in self.keys:
+                continue
+            spec = self.keys[key]
+            if spec["kind"] == "sysctl":
+                value = (baseline or {}).get("values", {}).get(key)
+                if value is None:
+                    value = restore.get(key, spec["default"])
+                try:
+                    value = _validate_settings({key: value}, self.keys)[key]
+                except ProfileError:
+                    value = spec["default"]
+                sysctl_entries[key] = value
+                display[key] = value
+            elif key in applied:
+                paths = (baseline or {}).get("sysfs", {}).get(key, {})
+                clean_paths: dict[str, str] = {}
+                if isinstance(paths, dict):
+                    for relative, value in sorted(paths.items()):
+                        try:
+                            relative = self._validate_sysfs_relative(key, relative)
+                        except ProfileError:
+                            continue
+                        if str(value) in spec["values"]:
+                            clean_paths[relative] = str(value)
+                if clean_paths:
+                    sysfs_entries[key] = clean_paths
+                    display[key] = next(iter(clean_paths.values()))
+        return sysctl_entries, sysfs_entries, display
+
+    def _restore_active_runtime(self, active: dict, baseline: dict | None) -> None:
+        sysctl_entries, sysfs_entries, _ = self._reset_plan(active, baseline)
+        for key, value in sorted(sysctl_entries.items()):
+            path = self.sysctl_runtime_path(key)
+            if path.is_file():
+                try:
+                    path.write_text(value + "\n", encoding="utf-8")
+                except OSError as exc:
+                    raise ProfileError(f"cannot restore {key}: {exc}") from exc
+        for key, paths in sorted(sysfs_entries.items()):
+            for relative, value in sorted(paths.items()):
+                self._write_sysfs_relative(key, relative, value)
 
     def _sysctl_config_for(self, available: dict[str, str]) -> str:
         lines = [SYSCTL_HEADER]
@@ -913,17 +1200,30 @@ class Engine:
             return False
         return True
 
+    def _restore_previous_scheduler(self, scheduler: str | None) -> None:
+        try:
+            self._run_scxctl(scheduler, quiet=True)
+        except ProfileError as exc:
+            print(
+                f"Warning: could not restore previous scheduler: {exc}",
+                file=sys.stderr,
+            )
+
     def _apply_scheduler(
         self,
         desired: str | None,
         previous: str | None,
         quiet: bool = False,
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
         if desired is None:
             if previous is None:
-                return False
-            return self._run_scxctl(None, quiet=quiet)
-        return self._run_scxctl(desired, quiet=quiet)
+                return False, None
+            if self._run_scxctl(None, quiet=quiet):
+                return True, None
+            return False, previous
+        if self._run_scxctl(desired, quiet=quiet):
+            return True, desired
+        return False, None
 
     def gamemode_hook(self, action: str) -> dict:
         if action not in ("start", "end"):
@@ -1052,17 +1352,25 @@ class Engine:
         if not (plan["repo"] or plan["aur"] or plan["enable"] or plan["disable"]):
             print("No package or service changes")
 
-    def _apply_packages(self, packages: list[str]) -> None:
+    def _apply_packages(self, packages: list[str]) -> list[dict]:
         if not packages:
-            return
+            return []
+        command = "sudo pacman -S --needed " + " ".join(packages)
+        pending = [
+            {
+                "action": "packages",
+                "items": list(packages),
+                "command": command,
+            }
+        ]
         pacman = Path(self.pacman_bin)
         if not pacman.is_file():
             print(
                 "Package installation skipped: pacman not found; install after boot: "
-                "sudo pacman -S --needed " + " ".join(packages),
+                + command,
                 file=sys.stderr,
             )
-            return
+            return pending
         try:
             result = subprocess.run(
                 [str(pacman), "-S", "--needed", "--noconfirm", *packages],
@@ -1070,42 +1378,127 @@ class Engine:
             )
         except OSError as exc:
             print(
-                f"Package installation skipped: {exc}; install after boot: "
-                "sudo pacman -S --needed " + " ".join(packages),
+                f"Package installation skipped: {exc}; install after boot: " + command,
                 file=sys.stderr,
             )
-            return
+            return pending
         if result.returncode != 0:
             print(
                 "Package installation did not complete (offline or repository error); "
-                "profile settings were applied. Install after boot: "
-                "sudo pacman -S --needed " + " ".join(packages),
+                "profile settings were applied. Install after boot: " + command,
                 file=sys.stderr,
             )
+            return pending
+        return []
 
-    def _apply_services(self, enable: list[str], disable: list[str]) -> None:
+    def _apply_services(self, enable: list[str], disable: list[str]) -> list[dict]:
         if not enable and not disable:
-            return
+            return []
         systemctl = Path(self.systemctl_bin)
         if not systemctl.is_file():
             print("Service changes skipped: systemctl not found", file=sys.stderr)
-            return
-        for action, services in (("disable", disable), ("enable", enable)):
-            if not services:
-                continue
+            return [
+                {
+                    "action": "services",
+                    "enable": list(enable),
+                    "disable": list(disable),
+                    "command": "systemctl enable --now " + " ".join(enable + disable),
+                }
+            ]
+        pending: list[dict] = []
+        enable_ok = True
+        if enable:
             try:
                 result = subprocess.run(
-                    [str(systemctl), action, "--now", *services], check=False
+                    [str(systemctl), "enable", "--now", *enable], check=False
                 )
             except OSError as exc:
-                print(f"Service changes ({action}) skipped: {exc}", file=sys.stderr)
-                continue
-            if result.returncode != 0:
+                print(f"Service changes (enable) skipped: {exc}", file=sys.stderr)
+                enable_ok = False
+            else:
+                if result.returncode != 0:
+                    print(
+                        "Service changes (enable) did not complete for: "
+                        + " ".join(enable),
+                        file=sys.stderr,
+                    )
+                    enable_ok = False
+            if not enable_ok:
+                pending.append(
+                    {
+                        "action": "services",
+                        "enable": list(enable),
+                        "command": "systemctl enable --now " + " ".join(enable),
+                    }
+                )
+        if disable:
+            if enable and not enable_ok:
                 print(
-                    f"Service changes ({action}) did not complete for: "
-                    + " ".join(services),
+                    "Service changes (disable) skipped because enable failed: "
+                    + " ".join(disable),
                     file=sys.stderr,
                 )
+                pending.append(
+                    {
+                        "action": "services",
+                        "disable": list(disable),
+                        "command": "systemctl disable --now " + " ".join(disable),
+                    }
+                )
+            else:
+                try:
+                    result = subprocess.run(
+                        [str(systemctl), "disable", "--now", *disable],
+                        check=False,
+                    )
+                except OSError as exc:
+                    print(f"Service changes (disable) skipped: {exc}", file=sys.stderr)
+                else:
+                    if result.returncode != 0:
+                        print(
+                            "Service changes (disable) did not complete for: "
+                            + " ".join(disable),
+                            file=sys.stderr,
+                        )
+                    else:
+                        return pending
+                pending.append(
+                    {
+                        "action": "services",
+                        "disable": list(disable),
+                        "command": "systemctl disable --now " + " ".join(disable),
+                    }
+                )
+        return pending
+
+    def _ensure_scx_loader(self, desired: str | None) -> list[dict]:
+        if desired is None or not Path(self.scxctl_bin).is_file():
+            return []
+        systemctl = Path(self.systemctl_bin)
+        if not systemctl.is_file():
+            return []
+        try:
+            result = subprocess.run(
+                [str(systemctl), "enable", "--now", "scx_loader.service"],
+                check=False,
+            )
+        except OSError as exc:
+            print(f"scx_loader.service could not be enabled: {exc}", file=sys.stderr)
+            return []
+        if result.returncode != 0:
+            print(
+                "scx_loader.service could not be enabled; scxctl may still work "
+                "if the service is already active.",
+                file=sys.stderr,
+            )
+            return [
+                {
+                    "action": "services",
+                    "enable": ["scx_loader.service"],
+                    "command": "systemctl enable --now scx_loader.service",
+                }
+            ]
+        return []
 
     def apply(
         self,
@@ -1121,37 +1514,35 @@ class Engine:
             raise ProfileError(f"unknown profile: {profile}")
         if not dry_run and os.geteuid() != 0:
             raise ProfileError("applying a profile requires root")
-        overrides = self._custom_or_profile_settings(profile, write=not dry_run)
-        active = self.load_active(write=not dry_run)
-        baseline = self.load_baseline(write=not dry_run)
-        baseline, _ = self._rebaseline_if_needed(baseline, active, write=not dry_run)
-        previous_profile = active.get("profile", PROFILE_NONE)
-        previous_scheduler = active.get("scheduler")
-        desired_scheduler = self.profile_scheduler(profile)
-        plan = self._package_service_plan(profile, previous_profile, groups)
-        plan["scheduler"] = desired_scheduler
-        plan["previous_scheduler"] = previous_scheduler
-        available, available_restore, available_overrides, unavailable = (
-            self._build_plan(profile, active, baseline, overrides)
-        )
-        persistent_restore = {
-            key: value
-            for key, value in available_restore.items()
-            if value != self.keys[key]["default"]
-        }
-        config_entries = {**persistent_restore, **available_overrides}
-        if unavailable and not dry_run:
-            print(
-                "Unavailable on this kernel: " + ", ".join(sorted(unavailable)),
-                file=sys.stderr,
-            )
-        config = self._sysctl_config_for(config_entries)
+        self.resolve_groups(profile, groups)
         if dry_run:
+            overrides = self._custom_or_profile_settings(profile, write=False)
+            active = self.load_active(write=False)
+            baseline = self.load_baseline(write=False)
+            baseline, _ = self._rebaseline_if_needed(baseline, active, write=False)
+            previous_profile = active.get("profile", PROFILE_NONE)
+            previous_scheduler = active.get("scheduler")
+            desired_scheduler = self.profile_scheduler(profile)
+            plan = self._package_service_plan(profile, previous_profile, groups)
+            plan["scheduler"] = desired_scheduler
+            plan["previous_scheduler"] = previous_scheduler
+            (
+                available,
+                persistent_restore,
+                available_overrides,
+                restore_sysfs,
+                unavailable,
+            ) = self._build_plan(profile, active, baseline, overrides)
+            config_entries = {**persistent_restore, **available_overrides}
+            config = self._sysctl_config_for(config_entries)
             print(f"Profile: {profile} ({PROFILE_NAMES.get(profile, profile)})")
             print(config, end="")
             for key, value in sorted(config_entries.items()):
                 if self.keys[key]["kind"] == "sysfs":
                     print(f"# sysfs: {key} = {value}")
+            for key, paths in sorted(restore_sysfs.items()):
+                for relative, value in sorted(paths.items()):
+                    print(f"# sysfs restore: {relative} = {value}")
             if unavailable:
                 print("# Unavailable: " + ", ".join(sorted(unavailable)))
             self._print_apply_plan(
@@ -1168,6 +1559,43 @@ class Engine:
                 "unavailable": unavailable,
                 "plan": plan,
             }
+
+        file_snapshot = self._snapshot_files(self._state_snapshot_paths())
+        try:
+            active = self.load_active(write=True)
+            baseline = self.load_baseline(write=True)
+            overrides = self._custom_or_profile_settings(profile, write=True)
+            baseline, _ = self._rebaseline_if_needed(baseline, active, write=True)
+            previous_profile = active.get("profile", PROFILE_NONE)
+            previous_scheduler = active.get("scheduler")
+            desired_scheduler = self.profile_scheduler(profile)
+            plan = self._package_service_plan(profile, previous_profile, groups)
+            plan["scheduler"] = desired_scheduler
+            plan["previous_scheduler"] = previous_scheduler
+            (
+                available,
+                persistent_restore,
+                available_overrides,
+                restore_sysfs,
+                unavailable,
+            ) = self._build_plan(profile, active, baseline, overrides)
+        except Exception as exc:
+            self._restore_files(file_snapshot)
+            if isinstance(exc, ProfileError):
+                raise
+            raise ProfileError(f"cannot prepare profile {profile}: {exc}") from exc
+        restore_sysctl = {
+            key: value
+            for key, value in available.items()
+            if self.keys[key]["kind"] == "sysctl" and key not in available_overrides
+        }
+        config_entries = {**persistent_restore, **available_overrides}
+        if unavailable:
+            print(
+                "Unavailable on this kernel: " + ", ".join(sorted(unavailable)),
+                file=sys.stderr,
+            )
+        config = self._sysctl_config_for(config_entries)
         self._print_apply_plan(
             profile,
             plan,
@@ -1176,66 +1604,99 @@ class Engine:
             no_services=no_services,
             no_scheduler=no_scheduler,
         )
-        self.write_atomic(self.sysctl_file, config)
-        for key, value in sorted(available.items()):
-            self._write_runtime_key(key, value)
-        if (
-            self.root == Path("/")
-            and any(self.keys[key]["kind"] == "sysctl" for key in config_entries)
-            and Path(self.sysctl_bin).is_file()
-        ):
-            subprocess.run(
-                [self.sysctl_bin, "-p", str(self.sysctl_file)],
-                check=True,
-            )
-        active_state = {
-            "schema_version": STATE_SCHEMA_VERSION,
-            "profile": profile,
-            "kernel_release": self.kernel_release,
-            "applied": available_overrides,
-            "restore": persistent_restore,
-            "scheduler": desired_scheduler,
-            "source": "boot" if boot else "apply",
-            "updated_at": _now(),
-        }
-        self.write_atomic(self.active_file, _json_text(active_state))
-        if not no_scheduler:
-            self._apply_scheduler(desired_scheduler, previous_scheduler)
-        if not boot and not no_packages:
-            self._apply_packages(plan["repo"])
-        if not boot and not no_services:
-            self._apply_services(plan["enable"], plan["disable"])
+        runtime_keys = (
+            set(available_overrides)
+            | set(restore_sysctl)
+            | set(restore_sysfs)
+            | set(persistent_restore)
+            | set(active.get("applied", {}))
+            | set(active.get("restore", {}))
+        )
+        runtime_snapshot = self._snapshot_runtime(runtime_keys)
+        scheduler_attempted = False
+        scheduler_changed = False
+        scheduler_actual = previous_scheduler
+        pending_actions: list[dict] = []
+        try:
+            if not boot and not no_packages:
+                pending_actions.extend(self._apply_packages(plan["repo"]))
+            self.write_atomic(self.sysctl_file, config)
+            for key, value in sorted(restore_sysctl.items()):
+                self._write_runtime_key(key, value)
+            for key, paths in sorted(restore_sysfs.items()):
+                for relative, value in sorted(paths.items()):
+                    self._write_sysfs_relative(key, relative, value)
+            for key, value in sorted(available_overrides.items()):
+                self._write_runtime_key(key, value)
+            if (
+                self.root == Path("/")
+                and any(self.keys[key]["kind"] == "sysctl" for key in config_entries)
+                and Path(self.sysctl_bin).is_file()
+            ):
+                subprocess.run(
+                    [self.sysctl_bin, "-p", str(self.sysctl_file)],
+                    check=True,
+                )
+            if not boot and not no_services:
+                pending_actions.extend(self._ensure_scx_loader(desired_scheduler))
+            if no_scheduler:
+                scheduler_actual = previous_scheduler
+            else:
+                scheduler_attempted = True
+                scheduler_changed, scheduler_actual = self._apply_scheduler(
+                    desired_scheduler, previous_scheduler
+                )
+            if not boot and not no_services:
+                pending_actions.extend(
+                    self._apply_services(plan["enable"], plan["disable"])
+                )
+            active_state = {
+                "schema_version": STATE_SCHEMA_VERSION,
+                "profile": profile,
+                "kernel_release": self.kernel_release,
+                "applied": available_overrides,
+                "restore": persistent_restore,
+                "scheduler": scheduler_actual,
+                "scheduler_target": desired_scheduler,
+                "groups": list(plan["selected_groups"]),
+                "pending": False,
+                "pending_actions": pending_actions,
+                "source": "boot" if boot else "apply",
+                "updated_at": _now(),
+            }
+            self.write_atomic(self.active_file, _json_text(active_state))
+        except Exception as exc:
+            self._restore_runtime_snapshot(runtime_snapshot)
+            self._restore_files(file_snapshot)
+            if scheduler_attempted and scheduler_changed:
+                self._restore_previous_scheduler(previous_scheduler)
+            if isinstance(exc, ProfileError):
+                raise
+            raise ProfileError(f"cannot apply profile {profile}: {exc}") from exc
         print(f"Applied MuliOS {profile} profile" + (" at boot" if boot else ""))
         return {
             "profile": profile,
             "available": available,
             "unavailable": unavailable,
             "plan": plan,
+            "scheduler": scheduler_actual,
+            "pending_actions": pending_actions,
         }
 
     def reset(self, dry_run: bool = False) -> dict:
         if not dry_run and os.geteuid() != 0:
             raise ProfileError("resetting a profile requires root")
-        baseline = self.load_baseline(write=not dry_run)
-        active = self.load_active(write=not dry_run)
-        previous_profile = active.get("profile", PROFILE_NONE)
-        previous_scheduler = active.get("scheduler")
-        previous_services = (
-            self._manifest(previous_profile)["services"]
-            if previous_profile in self.profiles
-            else []
-        )
-        restore_entries: dict[str, str] = {}
-        if baseline:
-            for key in baseline.get("values", {}):
-                value = self._baseline_scalar(baseline, key)
-                if value is not None:
-                    restore_entries[key] = value
-            for key in baseline.get("sysfs", {}):
-                value = self._baseline_scalar(baseline, key)
-                if value is not None:
-                    restore_entries[key] = value
         if dry_run:
+            baseline = self.load_baseline(write=False)
+            active = self.load_active(write=False)
+            previous_profile = active.get("profile", PROFILE_NONE)
+            previous_scheduler = active.get("scheduler")
+            previous_services = (
+                self._manifest(previous_profile)["services"]
+                if previous_profile in self.profiles
+                else []
+            )
+            _, _, restore_entries = self._reset_plan(active, baseline)
             print("Reset MuliOS profile (dry run)")
             print(f"Active profile: {previous_profile}")
             for key, value in sorted(restore_entries.items()):
@@ -1249,31 +1710,74 @@ class Engine:
             if self.sysctl_file.exists():
                 print(f"remove {self.sysctl_file}")
             return {"restore": restore_entries, "disable_services": previous_services}
-        if baseline:
-            for key, value in sorted(baseline.get("values", {}).items()):
+
+        preview_active = self.load_active(write=False)
+        if (
+            preview_active.get("profile", PROFILE_NONE) == PROFILE_NONE
+            and not preview_active.get("applied")
+            and not preview_active.get("restore")
+            and preview_active.get("scheduler") is None
+            and not self.sysctl_file.exists()
+        ):
+            print("Reset MuliOS profile")
+            return {"restore": {}}
+
+        file_snapshot = self._snapshot_files(self._state_snapshot_paths())
+        baseline = self.load_baseline(write=True)
+        active = self.load_active(write=True)
+        previous_profile = active.get("profile", PROFILE_NONE)
+        previous_scheduler = active.get("scheduler")
+        previous_services = (
+            self._manifest(previous_profile)["services"]
+            if previous_profile in self.profiles
+            else []
+        )
+        sysctl_entries, sysfs_entries, restore_entries = self._reset_plan(
+            active, baseline
+        )
+        runtime_snapshot = self._snapshot_runtime(
+            set(sysctl_entries) | set(sysfs_entries)
+        )
+        scheduler_attempted = False
+        scheduler_changed = False
+        scheduler_actual = previous_scheduler
+        try:
+            for key, value in sorted(sysctl_entries.items()):
                 self._write_runtime_key(key, value)
-            self._restore_sysfs_baseline(baseline)
-        if self.sysctl_file.exists():
-            self.sysctl_file.unlink()
-        active_state = {
-            "schema_version": STATE_SCHEMA_VERSION,
-            "profile": PROFILE_NONE,
-            "kernel_release": self.kernel_release,
-            "applied": {},
-            "restore": {},
-            "scheduler": None,
-            "source": "reset",
-            "updated_at": _now(),
-        }
-        self.write_atomic(self.active_file, _json_text(active_state))
-        if previous_scheduler is not None:
-            self._run_scxctl(None)
-        if previous_services:
-            self._apply_services([], previous_services)
+            for key, paths in sorted(sysfs_entries.items()):
+                for relative, value in sorted(paths.items()):
+                    self._write_sysfs_relative(key, relative, value)
+            if self.sysctl_file.exists():
+                self.sysctl_file.unlink()
+            if previous_scheduler is not None:
+                scheduler_attempted = True
+                scheduler_changed, scheduler_actual = self._apply_scheduler(
+                    None, previous_scheduler
+                )
+            pending_actions = (
+                self._apply_services([], previous_services) if previous_services else []
+            )
+            active_state = self._empty_active("reset")
+            active_state.update(
+                kernel_release=self.kernel_release,
+                scheduler=scheduler_actual,
+                scheduler_target=None,
+                pending_actions=pending_actions,
+                updated_at=_now(),
+            )
+            self.write_atomic(self.active_file, _json_text(active_state))
+        except Exception as exc:
+            self._restore_runtime_snapshot(runtime_snapshot)
+            self._restore_files(file_snapshot)
+            if scheduler_attempted and scheduler_changed:
+                self._restore_previous_scheduler(previous_scheduler)
+            if isinstance(exc, ProfileError):
+                raise
+            raise ProfileError(f"cannot reset profile: {exc}") from exc
         print("Reset MuliOS profile")
         return {"restore": restore_entries}
 
-    def diff(self, profile: str) -> list[str]:
+    def diff_data(self, profile: str) -> list[dict]:
         if profile not in self.profiles:
             raise ProfileError(f"unknown profile: {profile}")
         active = self.load_active(write=False)
@@ -1286,7 +1790,7 @@ class Engine:
         previous_applied = active.get("applied", {})
         previous_restore = active.get("restore", {})
         keys = sorted(set(previous_applied) | set(previous_restore) | set(overrides))
-        lines = []
+        changes = []
         for key in keys:
             before = self.read_key(key)
             if before is None:
@@ -1298,9 +1802,27 @@ class Engine:
             else:
                 after = self._baseline_scalar(baseline, key) or before
             if before != after:
-                unit = self.keys[key].get("unit", "")
-                suffix = f" {unit}" if unit else ""
-                lines.append(f"{key}: {before} -> {after}{suffix}")
+                spec = self.keys[key]
+                changes.append(
+                    {
+                        "key": key,
+                        "before": before,
+                        "after": after,
+                        "unit": spec.get("unit", ""),
+                        "kind": spec["kind"],
+                        "description": spec.get("description", ""),
+                    }
+                )
+        return changes
+
+    def diff(self, profile: str) -> list[str]:
+        lines = []
+        for change in self.diff_data(profile):
+            unit = change["unit"]
+            suffix = f" {unit}" if unit else ""
+            lines.append(
+                f"{change['key']}: {change['before']} -> " f"{change['after']}{suffix}"
+            )
         return lines
 
     # -- preview and status ------------------------------------------------
@@ -1521,21 +2043,31 @@ class Engine:
         active = info["active"]
         baseline = info["baseline"]
         active_scheduler = active.get("scheduler")
+        target_scheduler = active.get(
+            "scheduler_target",
+            self.profile_scheduler(active.get("profile", PROFILE_NONE)),
+        )
         status_scheduler_cmd = (
-            self.scheduler_command(active_scheduler)
-            if active_scheduler is not None
+            self.scheduler_command(target_scheduler)
+            if target_scheduler is not None
             else None
         )
         return {
             "schema_version": STATE_SCHEMA_VERSION,
             "active_profile": active.get("profile", PROFILE_NONE),
+            "active_source": active.get("source"),
+            "pending": bool(active.get("pending", False)),
+            "groups": active.get("groups", []),
+            "pending_actions": active.get("pending_actions", []),
             "kernel_release": info["kernel_release"],
             "target_kernel": info["target_kernel"],
             "applied": active.get("applied", {}),
             "restore": active.get("restore", {}),
             "scheduler": {
                 "active": active_scheduler,
-                "profile": self.profile_scheduler(active.get("profile", PROFILE_NONE)),
+                "profile": target_scheduler,
+                "target": target_scheduler,
+                "confirmed": bool(active_scheduler == target_scheduler),
                 "command": (
                     ["scxctl", *status_scheduler_cmd] if status_scheduler_cmd else None
                 ),
@@ -1565,6 +2097,10 @@ class Engine:
             f"Kernel: {data['kernel_release']}",
             f"Applied keys: {len(data['applied'])}; restore keys: {len(data['restore'])}",
         ]
+        if data.get("pending"):
+            lines.append("Pending: selected profile has not been applied yet")
+        if data.get("groups"):
+            lines.append("Optional groups: " + ", ".join(data["groups"]))
         baseline = data["baseline"]
         if baseline:
             lines.append(
@@ -1593,7 +2129,7 @@ class Engine:
     def set_custom(self, items: list[str], unset: list[str] | None = None) -> int:
         if os.geteuid() != 0:
             raise ProfileError("editing custom settings requires root")
-        settings = self.read_custom(write=True)
+        settings = dict(self.read_custom(write=False))
         for item in items:
             if "=" not in item:
                 raise ProfileError(f"expected KEY=VALUE, got {item}")
@@ -1605,6 +2141,8 @@ class Engine:
             settings.pop(key, None)
         settings = _validate_settings(settings, self.keys)
         state = {"schema_version": STATE_SCHEMA_VERSION, "values": settings}
+        # Migrate legacy custom state only after the new values validate.
+        self.read_custom(write=True)
         self.write_atomic(self.custom_file, _json_text(state))
         print(f"Saved {len(settings)} custom settings")
         return len(settings)
@@ -1630,12 +2168,18 @@ class Engine:
             raise ProfileError("import file must be a JSON object")
         if data.get("schema_version") != STATE_SCHEMA_VERSION:
             raise ProfileError("unsupported import schema version")
+        if "active" not in data:
+            raise ProfileError("import file is missing required field: active")
         active = self._normalize_active(data.get("active"))
+        if "custom" not in data:
+            raise ProfileError("import file is missing required field: custom")
+        custom = self._normalize_custom(data.get("custom"))
+        if "baseline" not in data:
+            raise ProfileError("import file is missing required field: baseline")
         baseline_raw = data.get("baseline")
         baseline = (
             self._normalize_baseline(baseline_raw) if baseline_raw is not None else None
         )
-        custom = self._normalize_custom(data.get("custom"))
         if (
             active.get("profile") != PROFILE_NONE
             and active.get("profile") not in self.profiles
@@ -1653,17 +2197,43 @@ class Engine:
             return {"active": active, "baseline": baseline, "custom": custom}
         if os.geteuid() != 0:
             raise ProfileError("importing profile state requires root")
-        if baseline is not None:
-            self.write_atomic(self.baseline_file, _json_text(baseline))
-        else:
-            if self.baseline_file.exists():
+        file_snapshot = self._snapshot_files(self._state_snapshot_paths())
+        runtime_snapshot = self._snapshot_runtime(set(self.keys))
+        old_active = self.load_active(write=False)
+        old_baseline = self.load_baseline(write=False)
+        previous_scheduler = old_active.get("scheduler")
+        scheduler_changed = False
+        try:
+            if (
+                old_active.get("profile", PROFILE_NONE) != PROFILE_NONE
+                or old_active.get("applied")
+                or old_active.get("restore")
+                or self.sysctl_file.exists()
+            ):
+                self._restore_active_runtime(old_active, old_baseline)
+                if self.sysctl_file.exists():
+                    self.sysctl_file.unlink()
+            if previous_scheduler is not None:
+                changed, _ = self._apply_scheduler(None, previous_scheduler, quiet=True)
+                scheduler_changed = changed
+            if baseline is not None:
+                self.write_atomic(self.baseline_file, _json_text(baseline))
+            elif self.baseline_file.exists():
                 self.baseline_file.unlink()
-        self.write_atomic(self.custom_file, _json_text(custom))
-        self.write_atomic(self.active_file, _json_text(active))
-        if apply_active and active.get("profile") != PROFILE_NONE:
-            self.apply(active["profile"], no_packages=True, no_services=True)
-        print("Imported MuliOS profile state")
-        return {"active": active, "baseline": baseline, "custom": custom}
+            self.write_atomic(self.custom_file, _json_text(custom))
+            self.write_atomic(self.active_file, _json_text(active))
+            if apply_active and active.get("profile") != PROFILE_NONE:
+                self.apply(active["profile"], no_packages=True, no_services=True)
+            print("Imported MuliOS profile state")
+            return {"active": active, "baseline": baseline, "custom": custom}
+        except Exception as exc:
+            self._restore_runtime_snapshot(runtime_snapshot)
+            self._restore_files(file_snapshot)
+            if scheduler_changed and previous_scheduler is not None:
+                self._restore_previous_scheduler(previous_scheduler)
+            if isinstance(exc, ProfileError):
+                raise
+            raise ProfileError(f"cannot import profile state: {exc}") from exc
 
     # -- doctor ------------------------------------------------------------
     def kernel_config_path(self) -> Path | None:
@@ -2071,12 +2641,21 @@ class Engine:
         gamemode_note = "; ".join(gamemode_notes) if gamemode_notes else "not detected"
         lines.append(f"  gamemode: {gamemode_note}")
         active_scheduler = active.get("scheduler")
+        target_scheduler = active.get(
+            "scheduler_target",
+            self.profile_scheduler(active.get("profile", PROFILE_NONE)),
+        )
         scxctl_state = (
             "available" if Path(self.scxctl_bin).is_file() else "not installed"
         )
+        target_text = (
+            f"; target {target_scheduler}"
+            if target_scheduler and target_scheduler != active_scheduler
+            else ""
+        )
         lines.append(
             f"Scheduler: {active_scheduler or 'kernel default (EEVDF)'} "
-            f"(scxctl {scxctl_state})"
+            f"(scxctl {scxctl_state}{target_text})"
         )
         lines.append(f"Profile service: {info['service']}")
         return "\n".join(lines)
@@ -2119,6 +2698,7 @@ def main(argv: list[str] | None = None) -> int:
 
     diff = commands.add_parser("diff")
     diff.add_argument("profile", choices=PROFILES)
+    diff.add_argument("--json", action="store_true")
 
     commands.add_parser("doctor")
 
@@ -2147,12 +2727,16 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "describe":
             print(engine.profiles[args.profile]["description"])
         elif args.command == "apply":
-            if args.boot:
-                if not engine.active_file.exists():
+            if args.boot and args.profile is not None:
+                profile = args.profile
+            elif args.boot:
+                active = engine.load_active(write=False)
+                profile = active.get("profile", "casual")
+                if (
+                    profile == PROFILE_NONE
+                    and active.get("source", "default") == "default"
+                ):
                     profile = "casual"
-                else:
-                    active = engine.load_active(write=False)
-                    profile = active.get("profile", "casual")
                 if profile == PROFILE_NONE:
                     print("No profile active; nothing to apply at boot")
                     return 0
@@ -2188,8 +2772,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "reset":
             engine.reset(dry_run=args.dry_run)
         elif args.command == "diff":
-            lines = engine.diff(args.profile)
-            print("\n".join(lines) if lines else "No differences")
+            if args.json:
+                print(
+                    json.dumps(engine.diff_data(args.profile), indent=2, sort_keys=True)
+                )
+            else:
+                lines = engine.diff(args.profile)
+                print("\n".join(lines) if lines else "No differences")
         elif args.command == "doctor":
             print(engine.doctor_text())
         elif args.command == "gamemode-hook":
