@@ -1814,20 +1814,47 @@ class Engine:
                 log_text = ""
         effective: dict[str, str] = {}
         floor: dict[str, str] = {}
+        ignored: dict[str, dict[str, str]] = {}
+        legacy_effective: dict[str, str] = {}
         for line in log_text.splitlines():
             if "MShield" not in line:
                 continue
             lower = line.lower()
-            for scope_key in ("ptrace_scope", "read_scope"):
-                match = re.search(rf"{scope_key}\s*[=:]\s*(\d+)", line)
-                if not match:
-                    match = re.search(rf"{scope_key}\s+(\d+)", line)
-                if not match:
-                    continue
-                if "floor" in lower:
-                    floor[scope_key] = match.group(1)
-                elif "effective" in lower:
-                    effective[scope_key] = match.group(1)
+            ignored_match = re.search(
+                r"ignoring\s+(ptrace_scope|read_scope)\s*=\s*(\d+)"
+                r"\s+below\s+compiled\s+policy\s+floor\s+(\d+)",
+                line,
+                re.IGNORECASE,
+            )
+            if ignored_match:
+                scope_key = ignored_match.group(1).lower()
+                requested = ignored_match.group(2)
+                floor_value = ignored_match.group(3)
+                ignored[scope_key] = {
+                    "requested": requested,
+                    "floor": floor_value,
+                }
+                floor.setdefault(scope_key, floor_value)
+                continue
+            if "compiled policy floor" in lower:
+                for scope_key in ("ptrace_scope", "read_scope"):
+                    match = re.search(rf"{scope_key}\s*[=:]\s*(\d+)", line)
+                    if match:
+                        floor[scope_key] = match.group(1)
+                continue
+            if "effective" in lower:
+                for scope_key in ("ptrace_scope", "read_scope"):
+                    match = re.search(rf"{scope_key}\s*[=:]\s*(\d+)", line)
+                    if match:
+                        effective[scope_key] = match.group(1)
+                continue
+            if "initialized" in lower:
+                for scope_key in ("ptrace_scope", "read_scope"):
+                    match = re.search(rf"{scope_key}\s*[=:]\s*(\d+)", line)
+                    if match:
+                        legacy_effective[scope_key] = match.group(1)
+        for scope_key, value in legacy_effective.items():
+            effective.setdefault(scope_key, value)
         return {
             "lsm_list": lsm_list,
             "lsm_text": lsm_text,
@@ -1835,6 +1862,7 @@ class Engine:
             "boot_params": boot_params,
             "effective": effective,
             "floor": floor,
+            "ignored": ignored,
             "selinux_compiled": (
                 "y" if config.get("CONFIG_SECURITY_SELINUX") == "y" else "unknown"
             ),
@@ -1968,6 +1996,21 @@ class Engine:
             lines.append(
                 "MShield compiled floor: unknown (not reported in available log)"
             )
+        ignored = mshield.get("ignored") or {}
+        if ignored:
+            details = ", ".join(
+                f"{key}={item['requested']} (floor {item['floor']})"
+                for key, item in sorted(ignored.items())
+            )
+            lines.append(
+                f"MShield ignored boot requests below compiled floor: {details}"
+            )
+        lines.append(
+            "MShield scope precedence: the compiled policy floor is the minimum; "
+            "boot parameters can raise scopes but requests below the floor are "
+            "ignored; effective scopes are read from the kernel log, not from "
+            "boot arguments or compile-time configuration alone."
+        )
         if mshield["lsm_config"]:
             lines.append(f"LSM order (CONFIG_LSM): {mshield['lsm_config']}")
             lines.append(
