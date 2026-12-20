@@ -41,7 +41,7 @@ def _schema_candidates() -> list[Path]:
 
 PACKAGE_NAME_RE = re.compile(r"^[a-z0-9@._+-]+$")
 SERVICE_UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
-GROUP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+GROUP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
 def _validate_name_list(value, field: str, pattern: re.Pattern) -> None:
@@ -110,6 +110,35 @@ def _validate_schema_document(schema: dict) -> dict:
         raise ProfileError("profile schema has no keys")
     if not isinstance(profiles, dict) or "custom" not in profiles:
         raise ProfileError("profile schema has no profiles")
+    schedulers = schema.get("schedulers")
+    if not isinstance(schedulers, dict) or not schedulers:
+        raise ProfileError("profile schema has no schedulers")
+    for name, scheduler in schedulers.items():
+        if not isinstance(name, str) or not re.fullmatch(r"scx_[a-z0-9_]+", name):
+            raise ProfileError(f"invalid sched_ext scheduler name: {name!r}")
+        if not isinstance(scheduler, dict):
+            raise ProfileError(f"invalid sched_ext scheduler entry: {name}")
+        scxctl_name = scheduler.get("scxctl_name")
+        if not isinstance(scxctl_name, str) or not re.fullmatch(
+            r"[a-z0-9_]+", scxctl_name
+        ):
+            raise ProfileError(f"{name} has invalid scxctl_name")
+        if scheduler.get("mode") not in (
+            "auto",
+            "gaming",
+            "powersave",
+            "lowlatency",
+            "server",
+        ):
+            raise ProfileError(f"{name} has invalid scx_loader mode")
+        if not str(scheduler.get("description", "")).strip():
+            raise ProfileError(f"{name} has no description")
+    gamemode = schema.get("gamemode", {})
+    if not isinstance(gamemode, dict):
+        raise ProfileError("gamemode section must be an object")
+    gamemode_scheduler = gamemode.get("start_scheduler")
+    if gamemode_scheduler not in schedulers:
+        raise ProfileError("gamemode start_scheduler is not in schedulers")
     for key, spec in keys.items():
         if not isinstance(spec, dict):
             raise ProfileError(f"invalid schema entry for {key}")
@@ -145,6 +174,13 @@ def _validate_schema_document(schema: dict) -> dict:
         if name != "custom":
             _validate_settings(profile["settings"], keys)
         _validate_profile_manifest(name, profile)
+        if "scheduler" not in profile:
+            raise ProfileError(f"profile {name} is missing scheduler field")
+        scheduler = profile["scheduler"]
+        if scheduler is not None and scheduler not in schedulers:
+            raise ProfileError(f"profile {name} has unknown scheduler: {scheduler!r}")
+        if name == "custom" and scheduler is not None:
+            raise ProfileError("custom profile must not select a scheduler")
     return schema
 
 
@@ -249,6 +285,7 @@ class Engine:
         systemctl_bin: str = "/usr/bin/systemctl",
         pacman_bin: str = "/usr/bin/pacman",
         dmesg_bin: str = "/usr/bin/dmesg",
+        scxctl_bin: str = "/usr/bin/scxctl",
     ) -> None:
         self.root = Path(root)
         self.schema = schema if schema is not None else SCHEMA
@@ -263,6 +300,7 @@ class Engine:
         self.systemctl_bin = systemctl_bin
         self.pacman_bin = pacman_bin
         self.dmesg_bin = dmesg_bin
+        self.scxctl_bin = scxctl_bin
         self.kernel_log_text: str | None = None
         self.profile_dir = self.root / "etc/mulios-profile"
         self.active_file = self.profile_dir / "active.json"
@@ -462,6 +500,7 @@ class Engine:
                 "kernel_release": None,
                 "applied": {},
                 "restore": {},
+                "scheduler": None,
                 "source": "default",
             }
         if not isinstance(raw, dict):
@@ -492,6 +531,7 @@ class Engine:
                 "kernel_release": None,
                 "applied": applied,
                 "restore": restore,
+                "scheduler": self.profile_scheduler(profile),
                 "source": "legacy-migration",
             }
         if raw.get("schema_version") != STATE_SCHEMA_VERSION:
@@ -506,12 +546,16 @@ class Engine:
             raise ProfileError("active state applied/restore must be objects")
         applied = _validate_settings(applied_raw, self.keys) if applied_raw else {}
         restore = _validate_settings(restore_raw, self.keys) if restore_raw else {}
+        scheduler = raw.get("scheduler")
+        if scheduler is not None and scheduler not in self.schema.get("schedulers", {}):
+            raise ProfileError(f"active state has unknown scheduler: {scheduler!r}")
         return {
             "schema_version": STATE_SCHEMA_VERSION,
             "profile": profile,
             "kernel_release": raw.get("kernel_release"),
             "applied": applied,
             "restore": restore,
+            "scheduler": scheduler,
             "source": raw.get("source", "state"),
             "updated_at": raw.get("updated_at"),
         }
@@ -819,6 +863,79 @@ class Engine:
                 lines.append(f"{key} = {value}\n")
         return "".join(lines)
 
+    def profile_scheduler(self, profile: str) -> str | None:
+        if profile not in self.profiles:
+            return None
+        return self.profiles[profile].get("scheduler")
+
+    def scheduler_command(self, scheduler: str | None) -> list[str] | None:
+        if scheduler is None:
+            return ["stop"]
+        meta = self.schema.get("schedulers", {}).get(scheduler)
+        if not meta:
+            return None
+        return ["switch", "--sched", meta["scxctl_name"], "--mode", meta["mode"]]
+
+    def _run_scxctl(self, scheduler: str | None, quiet: bool = False) -> bool:
+        command = self.scheduler_command(scheduler)
+        if command is None:
+            return False
+        scxctl = Path(self.scxctl_bin)
+        if not scxctl.is_file():
+            if not quiet:
+                wanted = scheduler or "kernel default (EEVDF)"
+                print(
+                    f"Scheduler change skipped: scxctl not found (wanted {wanted}); "
+                    "kernel default scheduler remains active. Install scx-scheds "
+                    "and scx-tools (optional group sched_ext) to enable sched_ext.",
+                    file=sys.stderr,
+                )
+            return False
+        try:
+            result = subprocess.run([str(scxctl), *command], check=False)
+        except OSError as exc:
+            if not quiet:
+                print(f"Scheduler change skipped: {exc}", file=sys.stderr)
+            return False
+        if result.returncode != 0:
+            if not quiet:
+                print(
+                    "Scheduler change did not complete "
+                    f"(scxctl exit {result.returncode}); falling back to the "
+                    "kernel default scheduler if scxctl stop succeeds.",
+                    file=sys.stderr,
+                )
+            if command[0] == "switch":
+                try:
+                    subprocess.run([str(scxctl), "stop"], check=False)
+                except OSError:
+                    pass
+            return False
+        return True
+
+    def _apply_scheduler(
+        self,
+        desired: str | None,
+        previous: str | None,
+        quiet: bool = False,
+    ) -> bool:
+        if desired is None:
+            if previous is None:
+                return False
+            return self._run_scxctl(None, quiet=quiet)
+        return self._run_scxctl(desired, quiet=quiet)
+
+    def gamemode_hook(self, action: str) -> dict:
+        if action not in ("start", "end"):
+            raise ProfileError(f"unknown gamemode hook action: {action}")
+        if action == "start":
+            target = self.schema.get("gamemode", {}).get("start_scheduler")
+        else:
+            active = self.load_active(write=False)
+            target = self.profile_scheduler(active.get("profile", PROFILE_NONE))
+        changed = self._run_scxctl(target, quiet=True)
+        return {"action": action, "scheduler": target, "changed": changed}
+
     def _manifest(self, profile: str) -> dict:
         preset = self.profiles[profile]
         return {
@@ -888,8 +1005,23 @@ class Engine:
         boot: bool,
         no_packages: bool,
         no_services: bool,
+        no_scheduler: bool = False,
     ) -> None:
         print(f"Profile plan: {profile}")
+        desired_scheduler = plan.get("scheduler")
+        previous_scheduler = plan.get("previous_scheduler")
+        scheduler_suffix = " (skipped: --no-scheduler)" if no_scheduler else ""
+        if desired_scheduler is not None:
+            command = self.scheduler_command(desired_scheduler) or []
+            command_text = "scxctl " + " ".join(command) if command else "unavailable"
+            print(
+                f"Scheduler: {desired_scheduler} ({command_text}; fallback: "
+                f"kernel default EEVDF if scxctl is missing or fails){scheduler_suffix}"
+            )
+        elif previous_scheduler is not None:
+            print("Scheduler: kernel default (EEVDF) (scxctl stop)" + scheduler_suffix)
+        else:
+            print("Scheduler: kernel default (EEVDF)")
         package_suffix = ""
         if boot:
             package_suffix = " (skipped: boot apply)"
@@ -982,6 +1114,7 @@ class Engine:
         boot: bool = False,
         no_packages: bool = False,
         no_services: bool = False,
+        no_scheduler: bool = False,
         groups: list[str] | None = None,
     ) -> dict:
         if profile not in self.profiles:
@@ -992,9 +1125,12 @@ class Engine:
         active = self.load_active(write=not dry_run)
         baseline = self.load_baseline(write=not dry_run)
         baseline, _ = self._rebaseline_if_needed(baseline, active, write=not dry_run)
-        plan = self._package_service_plan(
-            profile, active.get("profile", PROFILE_NONE), groups
-        )
+        previous_profile = active.get("profile", PROFILE_NONE)
+        previous_scheduler = active.get("scheduler")
+        desired_scheduler = self.profile_scheduler(profile)
+        plan = self._package_service_plan(profile, previous_profile, groups)
+        plan["scheduler"] = desired_scheduler
+        plan["previous_scheduler"] = previous_scheduler
         available, available_restore, available_overrides, unavailable = (
             self._build_plan(profile, active, baseline, overrides)
         )
@@ -1024,6 +1160,7 @@ class Engine:
                 boot=boot,
                 no_packages=no_packages,
                 no_services=no_services,
+                no_scheduler=no_scheduler,
             )
             return {
                 "profile": profile,
@@ -1037,6 +1174,7 @@ class Engine:
             boot=boot,
             no_packages=no_packages,
             no_services=no_services,
+            no_scheduler=no_scheduler,
         )
         self.write_atomic(self.sysctl_file, config)
         for key, value in sorted(available.items()):
@@ -1056,10 +1194,13 @@ class Engine:
             "kernel_release": self.kernel_release,
             "applied": available_overrides,
             "restore": persistent_restore,
+            "scheduler": desired_scheduler,
             "source": "boot" if boot else "apply",
             "updated_at": _now(),
         }
         self.write_atomic(self.active_file, _json_text(active_state))
+        if not no_scheduler:
+            self._apply_scheduler(desired_scheduler, previous_scheduler)
         if not boot and not no_packages:
             self._apply_packages(plan["repo"])
         if not boot and not no_services:
@@ -1078,6 +1219,7 @@ class Engine:
         baseline = self.load_baseline(write=not dry_run)
         active = self.load_active(write=not dry_run)
         previous_profile = active.get("profile", PROFILE_NONE)
+        previous_scheduler = active.get("scheduler")
         previous_services = (
             self._manifest(previous_profile)["services"]
             if previous_profile in self.profiles
@@ -1100,6 +1242,10 @@ class Engine:
                 print(f"restore {key} = {value}")
             if previous_services:
                 print("Services to disable: " + " ".join(previous_services))
+            if previous_scheduler is not None:
+                print("Scheduler: kernel default (EEVDF) (scxctl stop)")
+            else:
+                print("Scheduler: kernel default (EEVDF)")
             if self.sysctl_file.exists():
                 print(f"remove {self.sysctl_file}")
             return {"restore": restore_entries, "disable_services": previous_services}
@@ -1115,10 +1261,13 @@ class Engine:
             "kernel_release": self.kernel_release,
             "applied": {},
             "restore": {},
+            "scheduler": None,
             "source": "reset",
             "updated_at": _now(),
         }
         self.write_atomic(self.active_file, _json_text(active_state))
+        if previous_scheduler is not None:
+            self._run_scxctl(None)
         if previous_services:
             self._apply_services([], previous_services)
         print("Reset MuliOS profile")
@@ -1188,6 +1337,14 @@ class Engine:
         disable_services = [
             service for service in previous_services if service not in enable_services
         ]
+        previous_scheduler = active.get("scheduler")
+        desired_scheduler = self.profile_scheduler(profile)
+        if desired_scheduler is not None:
+            scheduler_cmd = self.scheduler_command(desired_scheduler)
+        elif previous_scheduler is not None:
+            scheduler_cmd = self.scheduler_command(None)
+        else:
+            scheduler_cmd = None
         previous_applied = active.get("applied", {})
         previous_restore = active.get("restore", {})
         keys = sorted(set(previous_applied) | set(previous_restore) | set(overrides))
@@ -1267,6 +1424,13 @@ class Engine:
                 "enable": enable_services,
                 "disable": disable_services,
             },
+            "scheduler": {
+                "profile": desired_scheduler,
+                "previous": previous_scheduler,
+                "command": ["scxctl", *scheduler_cmd] if scheduler_cmd else None,
+                "scxctl_available": Path(self.scxctl_bin).is_file(),
+                "fallback": "kernel default (EEVDF)",
+            },
             "cost": {
                 "repo_packages": len(repo_packages),
                 "aur_packages": len(manifest["aur_packages"]),
@@ -1303,6 +1467,21 @@ class Engine:
                 f"  {change['key']}: {change['current']} -> "
                 f"{change['proposed']}{suffix}{note}"
             )
+        scheduler = data.get("scheduler", {})
+        if scheduler.get("profile"):
+            command = " ".join(scheduler.get("command") or []) or "unavailable"
+            lines.append(
+                f"Scheduler: {scheduler['profile']} ({command}; fallback: "
+                f"{scheduler.get('fallback', 'kernel default (EEVDF)')})"
+            )
+            if not scheduler.get("scxctl_available", False):
+                lines.append(
+                    "  note: scxctl not installed; install optional group sched_ext "
+                    "(scx-scheds scx-tools) or keep the kernel default EEVDF"
+                )
+        else:
+            stop_note = " (scxctl stop)" if scheduler.get("previous") else ""
+            lines.append(f"Scheduler: kernel default (EEVDF){stop_note}")
         packages = data["packages"]
         lines.append("Packages (repo): " + (" ".join(packages["repo"]) or "none"))
         lines.append("Packages (AUR, manual): " + (" ".join(packages["aur"]) or "none"))
@@ -1341,6 +1520,12 @@ class Engine:
                 current[key] = value
         active = info["active"]
         baseline = info["baseline"]
+        active_scheduler = active.get("scheduler")
+        status_scheduler_cmd = (
+            self.scheduler_command(active_scheduler)
+            if active_scheduler is not None
+            else None
+        )
         return {
             "schema_version": STATE_SCHEMA_VERSION,
             "active_profile": active.get("profile", PROFILE_NONE),
@@ -1348,6 +1533,14 @@ class Engine:
             "target_kernel": info["target_kernel"],
             "applied": active.get("applied", {}),
             "restore": active.get("restore", {}),
+            "scheduler": {
+                "active": active_scheduler,
+                "profile": self.profile_scheduler(active.get("profile", PROFILE_NONE)),
+                "command": (
+                    ["scxctl", *status_scheduler_cmd] if status_scheduler_cmd else None
+                ),
+                "scxctl_available": Path(self.scxctl_bin).is_file(),
+            },
             "current": current,
             "baseline": baseline,
             "needs_rebaseline": bool(
@@ -1384,6 +1577,14 @@ class Engine:
             lines.append("Rebaseline needed: yes (kernel release changed)")
         lines.append(
             "Unavailable keys: " + (", ".join(data["unavailable_keys"]) or "none")
+        )
+        scheduler = data.get("scheduler", {})
+        scheduler_command_text = " ".join(scheduler.get("command") or []) or "default"
+        lines.append(
+            f"Scheduler: active {scheduler.get('active') or 'kernel default (EEVDF)'} "
+            f"(profile target: {scheduler.get('profile') or 'kernel default (EEVDF)'}, "
+            f"{scheduler_command_text}; scxctl "
+            f"{'available' if scheduler.get('scxctl_available') else 'not installed'})"
         )
         lines.append(f"Profile service: {data['service']}")
         return "\n".join(lines)
@@ -1802,22 +2003,38 @@ class Engine:
                 else "not detected"
             )
         )
-        gamemode_config = self.root / "etc/gamemode.ini"
-        gamemode_note = "not detected"
-        if gamemode_config.is_file():
+        gamemode_configs = [
+            self.root / "etc/gamemode.ini",
+            self.root / "usr/share/gamemode/gamemode.ini",
+        ]
+        gamemode_notes = []
+        for gamemode_config in gamemode_configs:
+            if not gamemode_config.is_file():
+                continue
             try:
                 text = gamemode_config.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 text = ""
-            if re.search(r"(?m)^\s*(start|end)\s*=", text):
-                gamemode_note = (
+            if "/usr/lib/mulios/gamemode-hook" in text:
+                gamemode_notes.append("MuliOS start/end hooks")
+            elif re.search(r"(?m)^\s*(start|end)\s*=", text):
+                gamemode_notes.append(
                     "custom start/end hooks present; check for duplicate hooks"
                 )
             else:
-                gamemode_note = (
+                gamemode_notes.append(
                     "configuration present (no custom start/end hooks detected)"
                 )
+        gamemode_note = "; ".join(gamemode_notes) if gamemode_notes else "not detected"
         lines.append(f"  gamemode: {gamemode_note}")
+        active_scheduler = active.get("scheduler")
+        scxctl_state = (
+            "available" if Path(self.scxctl_bin).is_file() else "not installed"
+        )
+        lines.append(
+            f"Scheduler: {active_scheduler or 'kernel default (EEVDF)'} "
+            f"(scxctl {scxctl_state})"
+        )
         lines.append(f"Profile service: {info['service']}")
         return "\n".join(lines)
 
@@ -1839,6 +2056,7 @@ def main(argv: list[str] | None = None) -> int:
     apply_parser.add_argument("--boot", action="store_true")
     apply_parser.add_argument("--no-packages", action="store_true")
     apply_parser.add_argument("--no-services", action="store_true")
+    apply_parser.add_argument("--no-scheduler", action="store_true")
     apply_parser.add_argument("--group", action="append", default=[], metavar="NAME")
 
     preview = commands.add_parser("preview")
@@ -1860,6 +2078,9 @@ def main(argv: list[str] | None = None) -> int:
     diff.add_argument("profile", choices=PROFILES)
 
     commands.add_parser("doctor")
+
+    gamemode_hook = commands.add_parser("gamemode-hook")
+    gamemode_hook.add_argument("action", choices=("start", "end"))
 
     commands.add_parser("export")
 
@@ -1904,6 +2125,7 @@ def main(argv: list[str] | None = None) -> int:
                 boot=args.boot,
                 no_packages=args.no_packages,
                 no_services=args.no_services,
+                no_scheduler=args.no_scheduler,
                 groups=args.group,
             )
         elif args.command == "preview":
@@ -1927,6 +2149,8 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(lines) if lines else "No differences")
         elif args.command == "doctor":
             print(engine.doctor_text())
+        elif args.command == "gamemode-hook":
+            engine.gamemode_hook(args.action)
         elif args.command == "export":
             print(json.dumps(engine.export_state(), indent=2, sort_keys=True))
         elif args.command == "import":

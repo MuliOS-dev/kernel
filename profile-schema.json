@@ -2,6 +2,21 @@
   "schema_version": 1,
   "state_schema_version": 1,
   "target_kernel": "7.2.3-MULIOS",
+  "schedulers": {
+    "scx_lavd": {
+      "scxctl_name": "lavd",
+      "mode": "gaming",
+      "description": "Latency-criticality aware virtual deadline sched_ext scheduler intended for gaming and handheld latency."
+    },
+    "scx_bpfland": {
+      "scxctl_name": "bpfland",
+      "mode": "auto",
+      "description": "Interactive desktop sched_ext scheduler intended to keep the desktop responsive under background load."
+    }
+  },
+  "gamemode": {
+    "start_scheduler": "scx_lavd"
+  },
   "keys": {
     "vm.swappiness": {
       "kind": "sysctl",
@@ -236,8 +251,10 @@
       "services": [],
       "optional_groups": {
         "streaming": ["obs-studio"],
-        "32bit": ["lib32-gamemode", "lib32-mangohud"]
-      }
+        "32bit": ["lib32-gamemode", "lib32-mangohud"],
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_lavd"
     },
     "code": {
       "name": "Code",
@@ -254,8 +271,10 @@
       "aur_packages": [],
       "services": ["docker.service"],
       "optional_groups": {
-        "containers": ["podman", "buildah"]
-      }
+        "containers": ["podman", "buildah"],
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_bpfland"
     },
     "ai": {
       "name": "AI",
@@ -275,8 +294,10 @@
       "optional_groups": {
         "amd": ["rocm-hip-sdk", "rocm-opencl-runtime"],
         "nvidia": ["cuda", "cudnn"],
-        "jupyter": ["jupyterlab", "ipython"]
-      }
+        "jupyter": ["jupyterlab", "ipython"],
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_bpfland"
     },
     "study": {
       "name": "Study",
@@ -292,7 +313,10 @@
       "packages": ["libreoffice-fresh", "zotero"],
       "aur_packages": [],
       "services": [],
-      "optional_groups": {}
+      "optional_groups": {
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_bpfland"
     },
     "privacy": {
       "name": "Privacy",
@@ -310,7 +334,8 @@
       "services": ["firewalld.service", "dnscrypt-proxy.service"],
       "optional_groups": {
         "tor": ["tor", "torbrowser-launcher"]
-      }
+      },
+      "scheduler": null
     },
     "casual": {
       "name": "Casual",
@@ -325,7 +350,10 @@
       "packages": [],
       "aur_packages": [],
       "services": [],
-      "optional_groups": {}
+      "optional_groups": {
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_bpfland"
     },
     "custom": {
       "name": "Custom",
@@ -335,6 +363,7 @@
       "aur_packages": [],
       "services": [],
       "optional_groups": {},
+      "scheduler": null,
       "user_defined": true
     }
   }

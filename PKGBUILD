@@ -355,10 +355,14 @@ _package-profiles() {
     "$pkgdir/usr/share/mulios-profile/profile-schema.json"
   install -Dm644 "$startdir/systemd/mulios-profile.service" \
     "$pkgdir/usr/lib/systemd/system/mulios-profile.service"
+  install -Dm644 "$startdir/gamemode/gamemode.ini" \
+    "$pkgdir/usr/share/gamemode/gamemode.ini"
+  install -Dm755 "$startdir/gamemode/mulios-gamemode-hook" \
+    "$pkgdir/usr/lib/mulios/gamemode-hook"
 
   # Ship one universal build recipe for the optional Settings rebuild workflow.
   local builder="$pkgdir/usr/share/mulios-kernel-builder"
-  install -d "$builder/vendor/mshield" "$builder/systemd"
+  install -d "$builder/vendor/mshield" "$builder/systemd" "$builder/gamemode"
   install -m644 "$startdir/PKGBUILD" "$builder/PKGBUILD"
   install -m644 "$startdir/Kconfig.mulios" "$builder/Kconfig.mulios"
   install -m644 "$startdir/config.x86_64" "$builder/config.x86_64"
@@ -366,6 +370,8 @@ _package-profiles() {
   install -m644 "$startdir/mulios-profile.py" "$builder/mulios-profile.py"
   install -m644 "$startdir/profile-schema.json" "$builder/profile-schema.json"
   install -m644 "$startdir/systemd/mulios-profile.service" "$builder/systemd/mulios-profile.service"
+  install -m644 "$startdir/gamemode/gamemode.ini" "$builder/gamemode/gamemode.ini"
+  install -m755 "$startdir/gamemode/mulios-gamemode-hook" "$builder/gamemode/mulios-gamemode-hook"
   cp -a "$startdir/vendor/mshield/." "$builder/vendor/mshield/"
 }
 
