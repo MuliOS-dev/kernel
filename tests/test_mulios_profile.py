@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -47,6 +48,7 @@ class ProfileTestBase(unittest.TestCase):
             kernel_release=kernel_release,
             sysctl_bin=str(self.root / "bin/sysctl"),
             systemctl_bin=str(self.root / "bin/systemctl"),
+            pacman_bin=str(self.root / "bin/pacman"),
             dmesg_bin=str(self.root / "bin/dmesg"),
         )
 
@@ -74,6 +76,13 @@ class ProfileTestBase(unittest.TestCase):
             "[default] powersave performance\n",
         )
         self.write_file("sys/module/zswap/parameters/enabled", "Y\n")
+
+    def fake_bin(self, name, body):
+        path = self.root / "bin" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
 
     def runtime_value(self, key):
         return self.engine.read_key(key)
@@ -538,6 +547,7 @@ class ExportImportTests(ProfileTestBase):
                 kernel_release=KERNEL_RELEASE,
                 sysctl_bin=str(root2 / "bin/sysctl"),
                 systemctl_bin=str(root2 / "bin/systemctl"),
+                pacman_bin=str(root2 / "bin/pacman"),
                 dmesg_bin=str(root2 / "bin/dmesg"),
             )
             for key, value in SYSCTL_DEFAULTS.items():
@@ -735,6 +745,309 @@ class CliTests(ProfileTestBase):
         self.assertEqual(code, 0)
         self.assertIn("Saved 1 custom settings", out)
         self.assertEqual(self.engine.load_custom()["values"], {"vm.swappiness": "25"})
+
+
+class ManifestSchemaTests(ProfileTestBase):
+    def test_manifest_fields_are_validated(self):
+        schema = copy.deepcopy(profile.SCHEMA)
+        schema["profiles"]["custom"]["packages"] = ["steam"]
+        with self.assertRaisesRegex(
+            profile.ProfileError, "custom profile must not define"
+        ):
+            profile._validate_schema_document(schema)
+        schema = copy.deepcopy(profile.SCHEMA)
+        schema["profiles"]["gaming"]["aur_packages"] = ["steam"]
+        with self.assertRaisesRegex(profile.ProfileError, "both repo and AUR"):
+            profile._validate_schema_document(schema)
+        schema = copy.deepcopy(profile.SCHEMA)
+        schema["profiles"]["code"]["services"] = ["docker"]
+        with self.assertRaisesRegex(
+            profile.ProfileError, "invalid name in code.services"
+        ):
+            profile._validate_schema_document(schema)
+        schema = copy.deepcopy(profile.SCHEMA)
+        schema["profiles"]["code"]["packages"] = ["Bad Package"]
+        with self.assertRaisesRegex(profile.ProfileError, "invalid name"):
+            profile._validate_schema_document(schema)
+
+    def test_profile_manifests_match_plan(self):
+        gaming = self.engine._manifest("gaming")
+        self.assertEqual(
+            gaming["packages"],
+            ["steam", "gamemode", "mangohud", "lutris", "wine", "vulkan-tools"],
+        )
+        self.assertEqual(gaming["aur_packages"], ["protonup-qt"])
+        self.assertNotIn("gamemoded.service", gaming["services"])
+        code = self.engine._manifest("code")
+        self.assertEqual(code["packages"], ["base-devel", "git", "docker"])
+        self.assertEqual(code["services"], ["docker.service"])
+        ai = self.engine._manifest("ai")
+        self.assertIn("amd", ai["optional_groups"])
+        self.assertIn("nvidia", ai["optional_groups"])
+        self.assertIn("python-pip", ai["packages"])
+        study = self.engine._manifest("study")
+        self.assertEqual(study["packages"], ["libreoffice-fresh", "zotero"])
+        privacy = self.engine._manifest("privacy")
+        self.assertIn("firewalld", privacy["packages"])
+        self.assertIn("dnscrypt-proxy", privacy["packages"])
+        self.assertIn("firewalld.service", privacy["services"])
+        casual = self.engine._manifest("casual")
+        self.assertEqual(
+            casual,
+            {"packages": [], "aur_packages": [], "services": [], "optional_groups": {}},
+        )
+        custom = self.engine._manifest("custom")
+        self.assertEqual(custom["packages"], [])
+        self.assertEqual(custom["services"], [])
+
+
+class PackageServiceTests(ProfileTestBase):
+    def instrument(self, pacman_exit=0, systemctl_exit=0):
+        self.pacman_log = self.root / "pacman.log"
+        self.systemctl_log = self.root / "systemctl.log"
+        pacman = self.fake_bin(
+            "pacman",
+            f'printf "%s\\n" "$*" >> {self.pacman_log}\nexit {pacman_exit}\n',
+        )
+        systemctl = self.fake_bin(
+            "systemctl",
+            f'printf "%s\\n" "$*" >> {self.systemctl_log}\nexit {systemctl_exit}\n',
+        )
+        return profile.Engine(
+            self.root,
+            kernel_release=KERNEL_RELEASE,
+            sysctl_bin=str(self.root / "bin/sysctl"),
+            systemctl_bin=str(systemctl),
+            pacman_bin=str(pacman),
+            dmesg_bin=str(self.root / "bin/dmesg"),
+        )
+
+    def test_apply_installs_repo_packages_and_never_removes_packages(self):
+        engine = self.instrument()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            engine.apply("gaming")
+        self.assertIn(
+            "Packages to install: steam gamemode mangohud lutris wine vulkan-tools",
+            out.getvalue(),
+        )
+        self.assertIn(
+            "AUR packages (not installed automatically): protonup-qt", out.getvalue()
+        )
+        calls = self.pacman_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            calls,
+            [
+                "-S --needed --noconfirm steam gamemode mangohud lutris wine vulkan-tools"
+            ],
+        )
+        self.assertNotIn("protonup-qt", "\n".join(calls))
+        self.assertFalse(any(call.split()[0].startswith("-R") for call in calls))
+        self.assertEqual(engine.load_active()["profile"], "gaming")
+
+    def test_switch_enables_new_service_and_disables_old_service(self):
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("code")
+        self.assertEqual(
+            self.pacman_log.read_text(encoding="utf-8").splitlines(),
+            ["-S --needed --noconfirm base-devel git docker"],
+        )
+        self.assertEqual(
+            self.systemctl_log.read_text(encoding="utf-8").splitlines(),
+            ["enable --now docker.service"],
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("casual")
+        self.assertEqual(
+            self.systemctl_log.read_text(encoding="utf-8").splitlines(),
+            ["enable --now docker.service", "disable --now docker.service"],
+        )
+        # Switching profiles never removes packages.
+        self.assertEqual(
+            len(self.pacman_log.read_text(encoding="utf-8").splitlines()), 1
+        )
+
+    def test_offline_or_failed_pacman_is_a_warning_not_an_error(self):
+        engine = self.instrument(pacman_exit=1)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            engine.apply("gaming")
+        self.assertIn("did not complete (offline or repository error)", err.getvalue())
+        self.assertIn("sudo pacman -S --needed", err.getvalue())
+        self.assertEqual(engine.load_active()["profile"], "gaming")
+        self.assertEqual(engine.read_key("vm.swappiness"), "10")
+
+    def test_missing_pacman_warns_and_keeps_profile(self):
+        engine = self.make_engine()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            engine.apply("gaming")
+        self.assertIn("Package installation skipped: pacman not found", err.getvalue())
+        self.assertEqual(engine.load_active()["profile"], "gaming")
+
+    def test_no_packages_and_no_services_flags_skip_commands(self):
+        engine = self.instrument()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            engine.apply("code", no_packages=True, no_services=True)
+        self.assertIn(
+            "Packages to install: base-devel git docker (skipped: --no-packages)",
+            out.getvalue(),
+        )
+        self.assertIn(
+            "Services to enable: docker.service (skipped: --no-services)",
+            out.getvalue(),
+        )
+        self.assertFalse(self.pacman_log.exists())
+        self.assertFalse(self.systemctl_log.exists())
+        self.assertEqual(engine.load_active()["applied"]["vm.swappiness"], "30")
+
+    def test_boot_apply_skips_packages_and_services(self):
+        engine = self.instrument()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            engine.apply("code", boot=True)
+        self.assertIn("(skipped: boot apply)", out.getvalue())
+        self.assertFalse(self.pacman_log.exists())
+        self.assertFalse(self.systemctl_log.exists())
+        self.assertEqual(engine.load_active()["source"], "boot")
+
+    def test_optional_groups_selection(self):
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("ai", groups=["amd"])
+        self.assertEqual(
+            self.pacman_log.read_text(encoding="utf-8").splitlines(),
+            [
+                (
+                    "-S --needed --noconfirm python python-pip python-virtualenv "
+                    "python-numpy rocm-hip-sdk rocm-opencl-runtime"
+                )
+            ],
+        )
+
+    def test_unknown_optional_group_is_rejected(self):
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(profile, "Engine", return_value=self.engine),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = profile.main(["apply", "ai", "--group", "bogus"])
+        self.assertEqual(code, 2)
+        self.assertIn("unknown optional group for ai: bogus", err.getvalue())
+
+    def test_service_failure_warns_but_keeps_profile(self):
+        engine = self.instrument(systemctl_exit=1)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            engine.apply("code")
+        self.assertIn("Service changes (enable) did not complete", err.getvalue())
+        self.assertEqual(engine.load_active()["profile"], "code")
+
+    def test_reset_disables_profile_services(self):
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("code")
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.reset()
+        self.assertEqual(
+            self.systemctl_log.read_text(encoding="utf-8").splitlines(),
+            ["enable --now docker.service", "disable --now docker.service"],
+        )
+        self.assertEqual(engine.load_active()["profile"], "none")
+
+
+class PreviewStatusTests(ProfileTestBase):
+    def test_preview_json_is_side_effect_free_and_lists_manifest(self):
+        data = self.engine.preview("gaming")
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["profile"], "gaming")
+        self.assertEqual(
+            data["packages"]["repo"],
+            ["steam", "gamemode", "mangohud", "lutris", "wine", "vulkan-tools"],
+        )
+        self.assertEqual(data["packages"]["aur"], ["protonup-qt"])
+        self.assertIn("streaming", data["packages"]["optional_groups"])
+        self.assertEqual(data["services"], {"enable": [], "disable": []})
+        keys = [change["key"] for change in data["changes"]["sysctl"]]
+        self.assertIn("vm.swappiness", keys)
+        sysfs_keys = [change["key"] for change in data["changes"]["sysfs"]]
+        self.assertIn("cpu.epp", sysfs_keys)
+        self.assertEqual(data["cost"]["repo_packages"], 6)
+        self.assertEqual(data["cost"]["download_size"], "unknown")
+        self.assertTrue(any("AUR packages" in warning for warning in data["warnings"]))
+        self.assertIn("No packages are removed", data["removal_policy"])
+        self.assertFalse((self.root / "etc/mulios-profile").exists())
+
+    def test_preview_services_and_groups(self):
+        code = self.engine.preview("code")
+        self.assertEqual(code["services"]["enable"], ["docker.service"])
+        ai = self.engine.preview("ai", ["amd"])
+        self.assertEqual(ai["packages"]["selected_groups"], ["amd"])
+        self.assertIn("rocm-hip-sdk", ai["packages"]["repo"])
+        self.assertEqual(ai["cost"]["groups_selected"], 1)
+
+    def test_preview_reports_unavailable_and_conflicts(self):
+        (self.root / "proc/sys/vm/compaction_proactiveness").unlink()
+        self.write_file("etc/sysctl.d/99-custom.conf", "vm.swappiness = 30\n")
+        data = self.engine.preview("gaming")
+        self.assertIn(
+            "vm.compaction_proactiveness",
+            [item["key"] for item in data["unavailable"]],
+        )
+        self.assertIn("/etc/sysctl.d/99-custom.conf", data["conflicts"])
+        self.assertTrue(
+            any("Other sysctl files" in warning for warning in data["warnings"])
+        )
+
+    def test_preview_cli_json_and_text(self):
+        code, out, _ = self.run_cli_engine(["preview", "code", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["services"]["enable"], ["docker.service"])
+        code, out, _ = self.run_cli_engine(["preview", "code"])
+        self.assertEqual(code, 0)
+        self.assertIn("Packages (repo): base-devel git docker", out)
+        self.assertIn("Services to enable: docker.service", out)
+
+    def run_cli_engine(self, argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(profile, "Engine", return_value=self.engine),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = profile.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_status_json_reports_active_values_and_mshield(self):
+        self.engine.apply("gaming", no_packages=True, no_services=True)
+        self.write_file(
+            "sys/kernel/security/lsm", "landlock,lockdown,yama,mshield,integrity,bpf\n"
+        )
+        self.write_file("proc/cmdline", "mshield.ptrace_scope=1 mshield.read_scope=0\n")
+        self.engine.kernel_log_text = "MShield: effective ptrace_scope=1 read_scope=0\n"
+        data = self.engine.status_data()
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["active_profile"], "gaming")
+        self.assertEqual(data["applied"]["vm.swappiness"], "10")
+        self.assertEqual(data["current"]["vm.swappiness"], "10")
+        self.assertEqual(data["baseline"]["values"]["vm.swappiness"], "60")
+        self.assertTrue(data["mshield"]["mshield_active"])
+        self.assertEqual(data["mshield"]["boot_params"]["mshield.ptrace_scope"], "1")
+        self.assertEqual(data["mshield"]["effective"]["ptrace_scope"], "1")
+        self.assertEqual(data["profiles"], list(profile.PROFILES))
+        code, out, _ = self.run_cli_engine(["status", "--json"])
+        self.assertEqual(code, 0)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["active_profile"], "gaming")
+        code, out, _ = self.run_cli_engine(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("Active profile: gaming", out)
 
 
 if __name__ == "__main__":

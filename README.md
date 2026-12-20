@@ -58,6 +58,46 @@ file. If a CPU does not advertise the requested energy-performance preference,
 the key is reported as unavailable and skipped. MuliOS does not change kernel
 configuration at runtime.
 
+### Package and service manifests
+
+Profiles also define repo packages, explicitly marked AUR packages, system
+services, and optional groups in `profile-schema.json`:
+
+| Profile | Repo packages | AUR (manual) | Services | Optional groups |
+| --- | --- | --- | --- | --- |
+| Gaming | `steam`, `gamemode`, `mangohud`, `lutris`, `wine`, `vulkan-tools` | `protonup-qt` | none | `streaming`, `32bit` |
+| Code | `base-devel`, `git`, `docker` | none | `docker.service` | `containers` |
+| AI | `python`, `python-pip`, `python-virtualenv`, `python-numpy` | none | none | `amd`, `nvidia`, `jupyter` |
+| Study | `libreoffice-fresh`, `zotero` | none | none | none |
+| Privacy | `firewalld`, `dnscrypt-proxy` | none | `firewalld.service`, `dnscrypt-proxy.service` | `tor` |
+| Casual | none | none | none | none |
+| Custom | none | none | none | none |
+
+`apply` prints the package and service plan. Repo packages are installed with
+`pacman -S --needed --noconfirm`; AUR packages are never installed automatically
+and are listed for manual installation. Optional groups are selected with
+`--group NAME` (or `--group all`). If pacman is missing or fails, `apply` prints
+a warning and still applies the runtime settings and exits with status 0, so an
+offline profile switch is not blocked. Packages from a previous profile are
+never removed. Services from the previous profile are disabled and the new
+profile services are enabled with `systemctl` when `apply` is called explicitly.
+
+`--no-packages` and `--no-services` skip those steps. `apply --boot` (the systemd
+service path) always skips package installation and service changes. The
+installer applies the profile live with `--no-packages --no-services`, then
+installs repo packages inside the target chroot after copy when the network is
+available; offline installs log a clear message with the command to run after
+first boot.
+
+Gaming does not enable `gamemoded.service` system-wide: the gamemode package
+ships a user unit that is D-Bus activated on demand. Privacy installs and
+enables firewalld and dnscrypt-proxy, but does not overwrite existing DNS
+resolver configuration or firewall rules.
+
+Use `mulios-profile preview <profile> [--json] [--group NAME]` for a read-only
+plan (settings changes, packages, services, cost note, warnings, and removal
+policy) and `mulios-profile status --json` for machine-readable state.
+
 ### State, baseline, and recovery
 
 State is stored under `/etc/mulios-profile/`:
