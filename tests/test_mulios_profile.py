@@ -689,6 +689,95 @@ class DoctorTests(ProfileTestBase):
         self.assertIn("Profile service: not detected", text)
 
 
+class MshieldAuditTests(ProfileTestBase):
+    def test_doctor_parses_ignored_boot_request_floor_and_effective(self):
+        self.write_file("proc/cmdline", "mshield.ptrace_scope=0 mshield.read_scope=0\n")
+        self.engine.kernel_log_text = (
+            "MShield: ignoring ptrace_scope=0 below compiled policy floor 1\n"
+            "MShield: initialized\n"
+            "MShield: compiled policy floor ptrace_scope=1 read_scope=0\n"
+            "MShield: effective ptrace_scope=1 read_scope=0\n"
+        )
+        status = self.engine.mshield_status({})
+        self.assertEqual(status["floor"], {"ptrace_scope": "1", "read_scope": "0"})
+        self.assertEqual(status["effective"], {"ptrace_scope": "1", "read_scope": "0"})
+        self.assertEqual(
+            status["ignored"],
+            {"ptrace_scope": {"requested": "0", "floor": "1"}},
+        )
+        text = self.engine.doctor_text()
+        self.assertIn(
+            "MShield ignored boot requests below compiled floor: "
+            "ptrace_scope=0 (floor 1)",
+            text,
+        )
+        self.assertIn(
+            "MShield scope precedence: the compiled policy floor is the minimum",
+            text,
+        )
+        self.assertIn("requests below the floor are ignored", text)
+        self.assertIn("effective scopes are read from the kernel log", text)
+
+    def test_doctor_parses_legacy_initialized_log_as_effective_fallback(self):
+        self.write_file("proc/cmdline", "mshield.ptrace_scope=2\n")
+        self.engine.kernel_log_text = (
+            "MShield: initialized; ptrace_scope=2 read_scope=1\n"
+        )
+        status = self.engine.mshield_status({})
+        self.assertEqual(status["effective"], {"ptrace_scope": "2", "read_scope": "1"})
+        self.assertEqual(status["floor"], {})
+        self.assertEqual(status["ignored"], {})
+
+    def test_vendor_mshield_audit_invariants_and_qemu_script(self):
+        repo = SPEC_PATH.parent
+        vendor = repo / "vendor/mshield"
+        source = (vendor / "kernel/mshield/mshield_lsm.c").read_text(encoding="utf-8")
+        self.assertIn('pr_info("MShield: initialized\\n");', source)
+        self.assertIn(
+            '"MShield: compiled policy floor ptrace_scope=%d read_scope=%d\\n"',
+            source,
+        )
+        self.assertIn('"MShield: effective ptrace_scope=%d read_scope=%d\\n"', source)
+        self.assertNotIn("MSHIELD_PLUS", source)
+        kconfig = (vendor / "kernel/mshield/Kconfig").read_text(encoding="utf-8")
+        self.assertNotIn("SECURITY_MSHIELD_PLUS", kconfig)
+        policy_lines = [
+            line.strip()
+            for line in (vendor / "policies/default.conf")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(policy_lines, ["ptrace_scope=1", "ptrace_read_scope=0"])
+        readme = (vendor / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "Privacy kernel profile selects a stricter read policy", readme
+        )
+        self.assertIn("not a MuliOS integration or support claim", readme)
+        self.assertTrue((vendor / "AUDIT.md").is_file())
+        self.assertTrue((vendor / "docs/THREAT_MODEL.md").is_file())
+        self.assertTrue((vendor / "docs/TESTING.md").is_file())
+        script = repo / "tests/qemu-mshield-smoke.sh"
+        self.assertTrue(os.access(script, os.X_OK))
+        script_text = script.read_text(encoding="utf-8")
+        self.assertIn("UNTESTED", script_text)
+        self.assertIn("MShield: compiled policy floor", script_text)
+        self.assertIn("MShield: ignoring ptrace_scope=", script_text)
+        syntax = subprocess.run(
+            ["sh", "-n", str(script)], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        missing = subprocess.run(
+            [str(script)],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("Usage:", missing.stderr)
+
+
 class CliTests(ProfileTestBase):
     def run_cli(self, argv):
         out = io.StringIO()

@@ -203,7 +203,10 @@ static int __init mshield_init(void)
 {
         security_add_hooks(mshield_hooks, ARRAY_SIZE(mshield_hooks),
                            &mshield_lsmid);
-        pr_info("MShield: initialized; ptrace_scope=%d read_scope=%d\n",
+        pr_info("MShield: initialized\n");
+        pr_info("MShield: compiled policy floor ptrace_scope=%d read_scope=%d\n",
+                MSHIELD_DEFAULT_PTRACE_SCOPE, MSHIELD_DEFAULT_READ_SCOPE);
+        pr_info("MShield: effective ptrace_scope=%d read_scope=%d\n",
                 READ_ONCE(mshield_ptrace_scope),
                 READ_ONCE(mshield_read_scope));
         return 0;

@@ -188,10 +188,26 @@ validates a separate saved configuration with Kconfiglib, and builds this same
 universal kernel package. It preserves MShield and shared hardware support and
 does not reboot automatically.
 
-MShield remains integrated in the universal kernel. Privacy applies additional
-runtime restrictions where supported; this is not a substitute for a full MAC
-policy or security audit. SELinux is compiled in the kernel configuration but is
-not selected by `CONFIG_LSM`, and MuliOS ships no SELinux policy.
+MShield remains integrated in the universal kernel. The vendored snapshot is
+reviewed in [`vendor/mshield/AUDIT.md`](vendor/mshield/AUDIT.md), with
+[threat model](vendor/mshield/docs/THREAT_MODEL.md) and
+[testing notes](vendor/mshield/docs/TESTING.md). The compiled policy comes from
+`vendor/mshield/policies/default.conf` (`ptrace_scope=1`,
+`ptrace_read_scope=0`); there is no per-edition or PRV compiled policy and
+runtime profiles cannot lower the floor. Boot parameters may raise scopes, and
+requests below the compiled floor are ignored and logged. `mulios-profile
+doctor` parses compiled-floor, effective, and ignored-request log lines and
+reports the precedence rule; boot arguments or compile-time config alone are not
+proof of effective policy.
+
+Privacy applies additional runtime restrictions where supported; this is not a
+substitute for a full MAC policy or security audit. SELinux is compiled in the
+kernel configuration but is not selected by `CONFIG_LSM`, and MuliOS ships no
+SELinux policy; do not treat SELinux as integrated. MShield runtime policy and
+boot behavior are **UNTESTED on target hardware** in this phase; no kernel was
+compiled. After a kernel build, run `tests/qemu-mshield-smoke.sh` (see its
+header and the vendored testing notes) under QEMU, then verify
+`/sys/kernel/security/lsm` and `mulios-profile doctor` on target hardware.
 
 ## NVIDIA and external kernel modules
 
