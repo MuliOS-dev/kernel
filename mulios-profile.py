@@ -1,193 +1,1336 @@
 #!/usr/bin/env python3
-"""Apply MuliOS workload profiles through validated Linux sysctl settings."""
+"""Apply MuliOS workload profiles through validated kernel runtime settings."""
+
 from __future__ import annotations
 
 import argparse
+import glob
+import gzip
 import json
 import os
-from pathlib import Path
+import platform
+import re
+import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
+from pathlib import Path
 
-PROFILE_DIR = Path("/etc/mulios-profile")
-ACTIVE_FILE = PROFILE_DIR / "active.json"
-BASELINE_FILE = PROFILE_DIR / "baseline.json"
-CUSTOM_FILE = PROFILE_DIR / "custom.json"
-SYSCTL_FILE = Path("/etc/sysctl.d/90-mulios-profile.conf")
-SYSCTL_ROOT = Path("/proc/sys")
-
-PROFILES = {
-    "gaming": {
-        "vm.swappiness": "10",
-        "vm.dirty_background_ratio": "5",
-        "vm.dirty_ratio": "15",
-        "vm.vfs_cache_pressure": "50",
-    },
-    "code": {
-        "vm.swappiness": "30",
-        "vm.dirty_background_ratio": "10",
-        "vm.dirty_ratio": "20",
-        "vm.vfs_cache_pressure": "100",
-    },
-    "ai": {
-        "vm.swappiness": "10",
-        "vm.dirty_background_ratio": "5",
-        "vm.dirty_ratio": "15",
-        "vm.vfs_cache_pressure": "100",
-    },
-    "study": {
-        "vm.swappiness": "60",
-        "vm.dirty_background_ratio": "10",
-        "vm.dirty_ratio": "20",
-        "vm.vfs_cache_pressure": "100",
-    },
-    "privacy": {
-        "vm.swappiness": "60",
-        "kernel.dmesg_restrict": "1",
-        "kernel.kptr_restrict": "2",
-        "kernel.perf_event_paranoid": "3",
-        "kernel.yama.ptrace_scope": "1",
-    },
-    "casual": {
-        "vm.swappiness": "60",
-        "vm.dirty_background_ratio": "10",
-        "vm.dirty_ratio": "20",
-        "vm.vfs_cache_pressure": "100",
-    },
-    "custom": {},
-}
-
-PROFILE_DESCRIPTIONS = {
-    "gaming": "Favors lower swap pressure and faster writeback thresholds for interactive, latency-sensitive workloads.",
-    "code": "Balances memory reclaim and writeback for development tools, builds, and virtual machines.",
-    "ai": "Keeps swap pressure low while using balanced cache reclaim for compute and data workloads.",
-    "study": "Uses balanced memory reclaim and writeback behavior for browsing, documents, and laptop use.",
-    "privacy": "Restricts kernel log, address, performance-counter, and cross-process inspection access where supported.",
-    "casual": "Uses balanced memory reclaim, writeback, and cache pressure for everyday workloads.",
-    "custom": "Applies the validated runtime sysctl values stored in the custom profile.",
-}
-
-LIMITS = {
-    "vm.swappiness": (0, 200),
-    "vm.dirty_background_ratio": (0, 100),
-    "vm.dirty_ratio": (0, 100),
-    "vm.vfs_cache_pressure": (0, 1000),
-    "kernel.dmesg_restrict": (0, 1),
-    "kernel.kptr_restrict": (0, 2),
-    "kernel.perf_event_paranoid": (-1, 4),
-    "kernel.yama.ptrace_scope": (0, 3),
-}
+SCHEMA_VERSION = 1
+STATE_SCHEMA_VERSION = 1
+DEFAULT_SCHEMA_PATH = Path("/usr/share/mulios-profile/profile-schema.json")
+DEFAULT_SYSCTL_FILE = Path("/etc/sysctl.d/90-mulios-profile.conf")
+DEFAULT_PROFILE_DIR = Path("/etc/mulios-profile")
+PROFILE_NONE = "none"
+SYSCTL_HEADER = "# Managed by mulios-profile; do not edit.\n"
 
 
 class ProfileError(ValueError):
     pass
 
 
-def validate(settings: dict[str, str]) -> dict[str, str]:
+def _schema_candidates() -> list[Path]:
+    candidates = []
+    override = os.environ.get("MULIOS_PROFILE_SCHEMA")
+    if override:
+        candidates.append(Path(override))
+    candidates.append(DEFAULT_SCHEMA_PATH)
+    candidates.append(Path(__file__).resolve().with_name("profile-schema.json"))
+    return candidates
+
+
+def _validate_schema_document(schema: dict) -> dict:
+    if not isinstance(schema, dict):
+        raise ProfileError("profile schema must be a JSON object")
+    if schema.get("schema_version") != SCHEMA_VERSION:
+        raise ProfileError("unsupported profile schema version")
+    keys = schema.get("keys")
+    profiles = schema.get("profiles")
+    if not isinstance(keys, dict) or not keys:
+        raise ProfileError("profile schema has no keys")
+    if not isinstance(profiles, dict) or "custom" not in profiles:
+        raise ProfileError("profile schema has no profiles")
+    for key, spec in keys.items():
+        if not isinstance(spec, dict):
+            raise ProfileError(f"invalid schema entry for {key}")
+        kind = spec.get("kind")
+        if kind not in ("sysctl", "sysfs"):
+            raise ProfileError(f"{key} has unsupported kind {kind!r}")
+        if spec.get("type") == "int":
+            if not isinstance(spec.get("min"), int) or not isinstance(
+                spec.get("max"), int
+            ):
+                raise ProfileError(f"{key} has invalid integer limits")
+            if "default" not in spec:
+                raise ProfileError(f"{key} has no default")
+        elif spec.get("type") == "enum":
+            values = spec.get("values")
+            if not isinstance(values, list) or not values:
+                raise ProfileError(f"{key} has no enum values")
+            if spec.get("default") not in values:
+                raise ProfileError(f"{key} default is not a valid enum value")
+        else:
+            raise ProfileError(f"{key} has unsupported type {spec.get('type')!r}")
+        if kind == "sysctl" and "." not in key:
+            raise ProfileError(f"{key} is not a valid sysctl name")
+        if kind == "sysfs" and not str(spec.get("path", "")).startswith("/sys/"):
+            raise ProfileError(f"{key} must have an absolute /sys path")
+    for name, profile in profiles.items():
+        if not isinstance(profile, dict):
+            raise ProfileError(f"invalid profile {name}")
+        if not str(profile.get("description", "")).strip():
+            raise ProfileError(f"profile {name} has no description")
+        if not isinstance(profile.get("settings"), dict):
+            raise ProfileError(f"profile {name} has no settings object")
+        if name != "custom":
+            _validate_settings(profile["settings"], keys)
+    return schema
+
+
+def load_schema(path: Path | None = None) -> dict:
+    candidates = [path] if path is not None else _schema_candidates()
+    for candidate in candidates:
+        try:
+            data = json.loads(Path(candidate).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProfileError(
+                f"cannot read profile schema {candidate}: {exc}"
+            ) from exc
+        return _validate_schema_document(data)
+    if path is not None:
+        raise ProfileError(f"profile schema not found: {path}")
+    raise ProfileError(
+        "profile schema not found: " + ", ".join(str(p) for p in candidates)
+    )
+
+
+def _validate_settings(settings: dict, keys: dict, allow_partial: bool = True) -> dict:
     if not isinstance(settings, dict):
         raise ProfileError("settings must be an object")
-    result = {}
+    result: dict[str, str] = {}
     for key, raw in settings.items():
-        if key not in LIMITS:
+        if key not in keys:
             raise ProfileError(f"unsupported kernel setting: {key}")
-        try:
-            value = int(str(raw), 10)
-        except ValueError as exc:
-            raise ProfileError(f"{key} must be an integer") from exc
-        minimum, maximum = LIMITS[key]
-        if not minimum <= value <= maximum:
-            raise ProfileError(f"{key} must be between {minimum} and {maximum}")
-        result[key] = str(value)
-    background = int(result.get("vm.dirty_background_ratio", 0))
-    dirty = int(result.get("vm.dirty_ratio", 100))
-    if background > dirty:
+        spec = keys[key]
+        if isinstance(raw, bool):
+            raise ProfileError(f"{key} must be a string or integer")
+        value_text = str(raw).strip()
+        if spec["type"] == "int":
+            try:
+                value = int(value_text, 10)
+            except ValueError as exc:
+                raise ProfileError(f"{key} must be an integer") from exc
+            if not spec["min"] <= value <= spec["max"]:
+                raise ProfileError(
+                    f"{key} must be between {spec['min']} and {spec['max']}"
+                )
+            result[key] = str(value)
+        else:
+            if value_text not in spec["values"]:
+                raise ProfileError(f"{key} must be one of: {', '.join(spec['values'])}")
+            result[key] = value_text
+    if (
+        "vm.dirty_background_ratio" in result
+        and "vm.dirty_ratio" in result
+        and int(result["vm.dirty_background_ratio"]) > int(result["vm.dirty_ratio"])
+    ):
         raise ProfileError("vm.dirty_background_ratio cannot exceed vm.dirty_ratio")
-    return result
+    if not allow_partial and not result:
+        raise ProfileError("settings must not be empty")
+    return dict(sorted(result.items()))
 
 
-def read_json(path: Path, default):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return default
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ProfileError(f"cannot read {path}: {exc}") from exc
+SCHEMA = load_schema()
+KEYS = SCHEMA["keys"]
+PROFILES = {name: profile["settings"] for name, profile in SCHEMA["profiles"].items()}
+PROFILE_DESCRIPTIONS = {
+    name: profile["description"] for name, profile in SCHEMA["profiles"].items()
+}
+PROFILE_NAMES = {
+    name: profile.get("name", name.title())
+    for name, profile in SCHEMA["profiles"].items()
+}
 
 
-def read_baseline() -> dict[str, str]:
-    saved = read_json(BASELINE_FILE, None)
-    if saved is not None:
-        return saved
-    baseline = {}
-    for key in LIMITS:
-        path = SYSCTL_ROOT / key.replace(".", "/")
-        if path.is_file():
-            baseline[key] = path.read_text(encoding="utf-8").strip()
-    return baseline
+def validate(settings: dict[str, str]) -> dict[str, str]:
+    return _validate_settings(settings, KEYS)
 
 
-def read_custom() -> dict[str, str]:
-    return validate(read_json(CUSTOM_FILE, {}))
-
-
-def write_atomic(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(content, encoding="utf-8")
-    os.chmod(temporary, 0o644)
-    temporary.replace(path)
-
-
-def effective_settings(profile: str, baseline: dict[str, str]) -> dict[str, str]:
-    overrides = read_custom() if profile == "custom" else PROFILES[profile]
-    return {**baseline, **validate(overrides)}
-
-
-def apply_profile(profile: str, dry_run: bool = False, boot: bool = False) -> None:
-    if profile not in PROFILES:
+def effective_settings(
+    profile: str, baseline: dict[str, str], schema: dict | None = None
+) -> dict[str, str]:
+    """Compatibility helper: merge preset overrides over a baseline mapping."""
+    active_schema = schema if schema is not None else SCHEMA
+    profiles = active_schema["profiles"]
+    if profile not in profiles:
         raise ProfileError(f"unknown profile: {profile}")
-    baseline = read_baseline()
-    settings = effective_settings(profile, baseline)
-    available = {
-        key: value for key, value in settings.items()
-        if (SYSCTL_ROOT / key.replace(".", "/")).is_file()
-    }
-    missing = sorted(set(settings) - set(available))
-    if missing:
-        print("Unavailable on this kernel: " + ", ".join(missing), file=sys.stderr)
-
-    config = "# Managed by mulios-profile; do not edit.\n"
-    config += "".join(f"{key} = {value}\n" for key, value in sorted(available.items()))
-    if dry_run:
-        print(f"Profile: {profile}\n{config}", end="")
-        return
-    if os.geteuid() != 0:
-        raise ProfileError("applying a profile requires root")
-
-    if not BASELINE_FILE.exists():
-        write_atomic(BASELINE_FILE, json.dumps(baseline, indent=2, sort_keys=True) + "\n")
-    write_atomic(SYSCTL_FILE, config)
-    write_atomic(ACTIVE_FILE, json.dumps({"profile": profile}, indent=2) + "\n")
-    if available:
-        subprocess.run(["/usr/bin/sysctl", "-p", str(SYSCTL_FILE)], check=True)
-    print(f"Applied MuliOS {profile} profile" + (" at boot" if boot else ""))
+    overrides = _validate_settings(profiles[profile]["settings"], active_schema["keys"])
+    return {**baseline, **overrides}
 
 
-def set_custom(items: list[str]) -> None:
-    if os.geteuid() != 0:
-        raise ProfileError("editing custom settings requires root")
-    settings = read_custom()
-    for item in items:
-        if "=" not in item:
-            raise ProfileError(f"expected KEY=VALUE, got {item}")
-        key, value = item.split("=", 1)
-        settings[key] = value
-    settings = validate(settings)
-    write_atomic(CUSTOM_FILE, json.dumps(settings, indent=2, sort_keys=True) + "\n")
-    print(f"Saved {len(settings)} custom settings")
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def main() -> int:
+def _json_text(data) -> str:
+    return json.dumps(data, indent=2, sort_keys=True) + "\n"
+
+
+class Engine:
+    def __init__(
+        self,
+        root: str | Path = "/",
+        schema: dict | None = None,
+        kernel_release: str | None = None,
+        sysctl_bin: str = "/usr/bin/sysctl",
+        systemctl_bin: str = "/usr/bin/systemctl",
+        pacman_bin: str = "/usr/bin/pacman",
+        dmesg_bin: str = "/usr/bin/dmesg",
+    ) -> None:
+        self.root = Path(root)
+        self.schema = schema if schema is not None else SCHEMA
+        self.keys = self.schema["keys"]
+        self.profiles = self.schema["profiles"]
+        self.kernel_release = (
+            kernel_release
+            or os.environ.get("MULIOS_PROFILE_KERNEL_RELEASE")
+            or platform.release()
+        )
+        self.sysctl_bin = sysctl_bin
+        self.systemctl_bin = systemctl_bin
+        self.pacman_bin = pacman_bin
+        self.dmesg_bin = dmesg_bin
+        self.kernel_log_text: str | None = None
+        self.profile_dir = self.root / "etc/mulios-profile"
+        self.active_file = self.profile_dir / "active.json"
+        self.baseline_file = self.profile_dir / "baseline.json"
+        self.custom_file = self.profile_dir / "custom.json"
+        self.sysctl_file = self.root / "etc/sysctl.d/90-mulios-profile.conf"
+
+    # -- generic files -----------------------------------------------------
+    def write_atomic(self, path: Path, content: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(content, encoding="utf-8")
+        os.chmod(temporary, 0o644)
+        temporary.replace(path)
+
+    def _backup_legacy(self, path: Path) -> None:
+        if not path.exists():
+            return
+        backup = path.with_name(path.name + ".v0.bak")
+        if not backup.exists():
+            shutil.copy2(path, backup)
+
+    def _read_json(self, path: Path, default=None):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return default
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ProfileError(f"cannot read {path}: {exc}") from exc
+
+    # -- runtime paths and values -----------------------------------------
+    def sysctl_runtime_path(self, key: str) -> Path:
+        return self.root / "proc/sys" / key.replace(".", "/")
+
+    def _sysfs_abs_path(self, relative: str) -> Path:
+        return self.root / relative.lstrip("/")
+
+    def _sysfs_glob(self, key: str) -> list[str]:
+        spec = self.keys[key]
+        pattern = str(self.root / spec["path"].lstrip("/"))
+        result = []
+        for match in sorted(glob.glob(pattern)):
+            path = Path(match)
+            if path.exists():
+                result.append("/" + str(path.relative_to(self.root)))
+        return result
+
+    def _read_text(self, path: Path) -> str | None:
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ProfileError(f"cannot read {path}: {exc}") from exc
+
+    def read_sysfs_value(self, relative: str) -> str | None:
+        text = self._read_text(self._sysfs_abs_path(relative))
+        if text is None:
+            return None
+        match = re.search(r"\[([^\]]+)\]", text)
+        if match:
+            return match.group(1).strip()
+        tokens = text.split()
+        return tokens[0] if tokens else text
+
+    def read_key_values(self, key: str) -> dict[str, str]:
+        spec = self.keys[key]
+        if spec["kind"] == "sysctl":
+            value = self._read_text(self.sysctl_runtime_path(key))
+            return (
+                {"/proc/sys/" + key.replace(".", "/"): value}
+                if value is not None
+                else {}
+            )
+        result = {}
+        for relative in self._sysfs_glob(key):
+            value = self.read_sysfs_value(relative)
+            if value is not None:
+                result[relative] = value
+        return result
+
+    def read_key(self, key: str) -> str | None:
+        values = self.read_key_values(key)
+        if not values:
+            return None
+        return next(iter(values.values()))
+
+    def _sysfs_available_values(self, key: str) -> list[str] | None:
+        spec = self.keys[key]
+        available_glob = spec.get("available_path")
+        if not available_glob:
+            return None
+        available_basename = Path(available_glob).name
+        paths = self._sysfs_glob(key)
+        if not paths:
+            return None
+        available_path = self._sysfs_abs_path(
+            str(Path(paths[0]).parent / available_basename)
+        )
+        if not available_path.is_file():
+            return None
+        try:
+            text = available_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        values = [part.strip("[]") for part in text.split()]
+        return values or None
+
+    def _probe_sysfs_value(self, key: str, value: str) -> tuple[bool, str]:
+        spec = self.keys[key]
+        paths = self._sysfs_glob(key)
+        if not paths:
+            return False, "no matching sysfs path"
+        if value not in spec["values"]:
+            return False, "value is not in the schema enum"
+        available = self._sysfs_available_values(key)
+        if available is not None and value not in available:
+            return (
+                False,
+                f"{value} is not supported (available: {', '.join(available)})",
+            )
+        first_text = self._read_text(self._sysfs_abs_path(paths[0])) or ""
+        tokens = [part.strip("[]") for part in first_text.split()]
+        if len(tokens) > 1 and value not in tokens:
+            return False, f"{value} is not supported (available: {', '.join(tokens)})"
+        return True, ""
+
+    def _probe_key(self, key: str, value: str) -> tuple[bool, str]:
+        spec = self.keys[key]
+        if spec["kind"] == "sysctl":
+            path = self.sysctl_runtime_path(key)
+            if not path.is_file():
+                return False, "sysctl path is not present"
+            return True, ""
+        return self._probe_sysfs_value(key, value)
+
+    def _write_runtime_key(self, key: str, value: str) -> bool:
+        spec = self.keys[key]
+        if spec["kind"] == "sysctl":
+            path = self.sysctl_runtime_path(key)
+            if not path.is_file():
+                return False
+            try:
+                path.write_text(value + "\n", encoding="utf-8")
+            except OSError as exc:
+                raise ProfileError(f"cannot write {key}: {exc}") from exc
+            return True
+        ok, _ = self._probe_sysfs_value(key, value)
+        if not ok:
+            return False
+        for relative in self._sysfs_glob(key):
+            path = self._sysfs_abs_path(relative)
+            try:
+                path.write_text(value + "\n", encoding="utf-8")
+            except OSError as exc:
+                raise ProfileError(f"cannot write {relative}: {exc}") from exc
+        return True
+
+    def _restore_sysfs_baseline(self, baseline: dict) -> None:
+        for key, paths in baseline.get("sysfs", {}).items():
+            if key not in self.keys:
+                continue
+            for relative, value in paths.items():
+                path = self._sysfs_abs_path(relative)
+                if not path.exists():
+                    continue
+                try:
+                    path.write_text(str(value) + "\n", encoding="utf-8")
+                except OSError as exc:
+                    raise ProfileError(f"cannot restore {relative}: {exc}") from exc
+
+    # -- state files -------------------------------------------------------
+    def _managed_sysctl_values(self) -> dict[str, str]:
+        if not self.sysctl_file.is_file():
+            return {}
+        try:
+            text = self.sysctl_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ProfileError(f"cannot read {self.sysctl_file}: {exc}") from exc
+        result = {}
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if key in self.keys and self.keys[key]["kind"] == "sysctl":
+                result[key] = value
+        return result
+
+    def _normalize_active(self, raw) -> dict:
+        if raw is None:
+            return {
+                "schema_version": STATE_SCHEMA_VERSION,
+                "profile": PROFILE_NONE,
+                "kernel_release": None,
+                "applied": {},
+                "restore": {},
+                "source": "default",
+            }
+        if not isinstance(raw, dict):
+            raise ProfileError("active state must be a JSON object")
+        legacy = "schema_version" not in raw
+        if legacy:
+            profile = raw.get("profile", "casual")
+            known = set(self.profiles) | {PROFILE_NONE}
+            if profile not in known:
+                raise ProfileError(f"active state has unknown profile: {profile}")
+            applied = {}
+            restore = {}
+            if profile != PROFILE_NONE:
+                if profile == "custom":
+                    overrides = self._normalize_custom(
+                        self._read_json(self.custom_file, None)
+                    )["values"]
+                else:
+                    overrides = self.profiles[profile]["settings"]
+                applied = {
+                    key: value
+                    for key, value in self._managed_sysctl_values().items()
+                    if key in overrides
+                }
+            return {
+                "schema_version": STATE_SCHEMA_VERSION,
+                "profile": profile,
+                "kernel_release": None,
+                "applied": applied,
+                "restore": restore,
+                "source": "legacy-migration",
+            }
+        if raw.get("schema_version") != STATE_SCHEMA_VERSION:
+            raise ProfileError("unsupported active state version")
+        profile = raw.get("profile", PROFILE_NONE)
+        known = set(self.profiles) | {PROFILE_NONE}
+        if profile not in known:
+            raise ProfileError(f"active state has unknown profile: {profile}")
+        applied_raw = raw.get("applied", {})
+        restore_raw = raw.get("restore", {})
+        if not isinstance(applied_raw, dict) or not isinstance(restore_raw, dict):
+            raise ProfileError("active state applied/restore must be objects")
+        applied = _validate_settings(applied_raw, self.keys) if applied_raw else {}
+        restore = _validate_settings(restore_raw, self.keys) if restore_raw else {}
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "profile": profile,
+            "kernel_release": raw.get("kernel_release"),
+            "applied": applied,
+            "restore": restore,
+            "source": raw.get("source", "state"),
+            "updated_at": raw.get("updated_at"),
+        }
+
+    def load_active(self, write: bool = False) -> dict:
+        raw = self._read_json(self.active_file, None)
+        if raw is None:
+            return self._normalize_active(None)
+        legacy = isinstance(raw, dict) and "schema_version" not in raw
+        active = self._normalize_active(raw)
+        if legacy and write:
+            self._backup_legacy(self.active_file)
+            self.write_atomic(self.active_file, _json_text(active))
+        return active
+
+    def _normalize_custom(self, raw) -> dict:
+        if raw is None:
+            return {"schema_version": STATE_SCHEMA_VERSION, "values": {}}
+        if not isinstance(raw, dict):
+            raise ProfileError("custom state must be a JSON object")
+        legacy = "schema_version" not in raw
+        if legacy:
+            return {
+                "schema_version": STATE_SCHEMA_VERSION,
+                "values": _validate_settings(raw, self.keys),
+            }
+        if raw.get("schema_version") != STATE_SCHEMA_VERSION:
+            raise ProfileError("unsupported custom state version")
+        values = raw.get("values", {})
+        if not isinstance(values, dict):
+            raise ProfileError("custom values must be an object")
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "values": _validate_settings(values, self.keys),
+        }
+
+    def load_custom(self, write: bool = False) -> dict:
+        raw = self._read_json(self.custom_file, None)
+        custom = self._normalize_custom(raw)
+        legacy = isinstance(raw, dict) and "schema_version" not in raw
+        if legacy and write:
+            self._backup_legacy(self.custom_file)
+            self.write_atomic(self.custom_file, _json_text(custom))
+        return custom
+
+    def read_custom(self, write: bool = False) -> dict[str, str]:
+        return self.load_custom(write=write)["values"]
+
+    def _normalize_baseline(self, raw) -> dict | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ProfileError("baseline state must be a JSON object")
+        if "schema_version" not in raw:
+            legacy_values = {}
+            for key, value in raw.items():
+                if key in self.keys and self.keys[key]["kind"] == "sysctl":
+                    legacy_values[key] = value
+            return {
+                "schema_version": STATE_SCHEMA_VERSION,
+                "kernel_release": None,
+                "captured_at": None,
+                "source": "legacy-migration",
+                "values": _validate_settings(legacy_values, self.keys),
+                "sysfs": {},
+                "sources": {key: "legacy" for key in legacy_values},
+            }
+        if raw.get("schema_version") != STATE_SCHEMA_VERSION:
+            raise ProfileError("unsupported baseline state version")
+        values_raw = raw.get("values", {})
+        sysfs_raw = raw.get("sysfs", {})
+        if not isinstance(values_raw, dict) or not isinstance(sysfs_raw, dict):
+            raise ProfileError("baseline values/sysfs must be objects")
+        values = _validate_settings(values_raw, self.keys) if values_raw else {}
+        for key in values:
+            if self.keys[key]["kind"] != "sysctl":
+                raise ProfileError(f"baseline values has non-sysctl key: {key}")
+        sysfs: dict[str, dict[str, str]] = {}
+        for key, paths in sysfs_raw.items():
+            if key not in self.keys:
+                raise ProfileError(f"baseline has unknown sysfs key: {key}")
+            spec = self.keys[key]
+            if spec["kind"] != "sysfs":
+                raise ProfileError(f"baseline sysfs has non-sysfs key: {key}")
+            if not isinstance(paths, dict):
+                raise ProfileError(f"baseline sysfs key {key} must map paths to values")
+            clean_paths = {}
+            for relative, value in paths.items():
+                if not str(relative).startswith("/sys/"):
+                    raise ProfileError(f"baseline path for {key} is not under /sys")
+                if str(value) not in spec["values"]:
+                    raise ProfileError(f"baseline value for {key} is invalid: {value}")
+                clean_paths[str(relative)] = str(value)
+            sysfs[key] = clean_paths
+        sources = raw.get("sources", {})
+        if not isinstance(sources, dict):
+            sources = {}
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "kernel_release": raw.get("kernel_release"),
+            "previous_kernel_release": raw.get("previous_kernel_release"),
+            "captured_at": raw.get("captured_at"),
+            "source": raw.get("source", "state"),
+            "values": values,
+            "sysfs": sysfs,
+            "sources": sources,
+        }
+
+    def load_baseline(self, write: bool = False) -> dict | None:
+        raw = self._read_json(self.baseline_file, None)
+        if raw is None:
+            return None
+        legacy = isinstance(raw, dict) and "schema_version" not in raw
+        baseline = self._normalize_baseline(raw)
+        if legacy and write:
+            self._backup_legacy(self.baseline_file)
+            self.write_atomic(self.baseline_file, _json_text(baseline))
+        return baseline
+
+    def capture_baseline(
+        self,
+        previous: dict | None = None,
+        active: dict | None = None,
+        reason: str = "first-apply",
+    ) -> dict:
+        active = active or self.load_active(write=False)
+        managed_sysctl = self._managed_sysctl_values()
+        applied_keys = set(active.get("applied", {}))
+        managed_all = set(applied_keys)
+        if not self.active_file.is_file() and managed_sysctl:
+            managed_all |= set(managed_sysctl)
+
+        def previous_is_trustworthy(source: str | None) -> bool:
+            if previous is None:
+                return False
+            if previous.get("source") in ("legacy-migration", "legacy"):
+                return False
+            return source not in (None, "legacy", "unknown")
+
+        baseline = {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "kernel_release": self.kernel_release,
+            "captured_at": _now(),
+            "source": reason,
+            "values": {},
+            "sysfs": {},
+            "sources": {},
+        }
+        if previous is not None:
+            baseline["previous_kernel_release"] = previous.get("kernel_release")
+        for key, spec in self.keys.items():
+            if spec["kind"] == "sysctl":
+                runtime = self._read_text(self.sysctl_runtime_path(key))
+                if runtime is None:
+                    continue
+                if key in managed_all:
+                    previous_value = (
+                        previous.get("values", {}).get(key) if previous else None
+                    )
+                    previous_source = (
+                        previous.get("sources", {}).get(key) if previous else None
+                    )
+                    applied_value = managed_sysctl.get(key) or active.get(
+                        "applied", {}
+                    ).get(key)
+                    if previous_value is not None and (
+                        previous_is_trustworthy(previous_source)
+                        or previous_value != applied_value
+                    ):
+                        value = previous_value
+                        source = "carried-previous-baseline"
+                    else:
+                        value = spec["default"]
+                        source = "schema-default"
+                else:
+                    value = runtime
+                    source = "proc-sys"
+                try:
+                    canonical = _validate_settings({key: value}, self.keys)[key]
+                except ProfileError:
+                    canonical = spec["default"]
+                    source = "schema-default"
+                baseline["values"][key] = canonical
+                baseline["sources"][key] = source
+            else:
+                paths = self._sysfs_glob(key)
+                if not paths:
+                    continue
+                for relative in paths:
+                    runtime = self.read_sysfs_value(relative)
+                    if runtime is None:
+                        continue
+                    if key in applied_keys:
+                        previous_value = (
+                            previous.get("sysfs", {}).get(key, {}).get(relative)
+                            if previous
+                            else None
+                        )
+                        previous_source = (
+                            previous.get("sources", {}).get(key) if previous else None
+                        )
+                        applied_value = active.get("applied", {}).get(key)
+                        if previous_value is not None and (
+                            previous_is_trustworthy(previous_source)
+                            or previous_value != applied_value
+                        ):
+                            value = previous_value
+                            source = "carried-previous-baseline"
+                        else:
+                            value = spec["default"]
+                            source = "schema-default"
+                    else:
+                        value = runtime
+                        source = "proc-sys"
+                    if value not in spec["values"]:
+                        value = spec["default"]
+                        source = "schema-default"
+                    baseline["sysfs"].setdefault(key, {})[relative] = value
+                    existing_source = baseline["sources"].get(key)
+                    if existing_source and existing_source != source:
+                        baseline["sources"][key] = "mixed"
+                    else:
+                        baseline["sources"][key] = source
+        return baseline
+
+    def _baseline_scalar(self, baseline: dict | None, key: str) -> str | None:
+        if baseline is None or key not in self.keys:
+            return None
+        spec = self.keys[key]
+        if spec["kind"] == "sysctl":
+            return baseline.get("values", {}).get(key)
+        paths = baseline.get("sysfs", {}).get(key, {})
+        if not paths:
+            return None
+        return next(iter(paths.values()))
+
+    def _rebaseline_if_needed(
+        self, baseline: dict | None, active: dict, write: bool
+    ) -> tuple[dict, bool]:
+        if baseline is None:
+            new_baseline = self.capture_baseline(
+                previous=None, active=active, reason="first-apply"
+            )
+            if write:
+                self.write_atomic(self.baseline_file, _json_text(new_baseline))
+            return new_baseline, True
+        if baseline.get("kernel_release") == self.kernel_release:
+            return baseline, False
+        old_release = baseline.get("kernel_release")
+        new_baseline = self.capture_baseline(
+            previous=baseline, active=active, reason="kernel-release-change"
+        )
+        new_baseline["previous_kernel_release"] = old_release
+        if write:
+            self.write_atomic(self.baseline_file, _json_text(new_baseline))
+        print(
+            f"Kernel release changed ({old_release or 'unknown'} -> "
+            f"{self.kernel_release}); re-captured baseline",
+            file=sys.stderr,
+        )
+        return new_baseline, True
+
+    # -- apply, reset, diff ------------------------------------------------
+    def _custom_or_profile_settings(self, profile: str, write: bool) -> dict[str, str]:
+        if profile not in self.profiles:
+            raise ProfileError(f"unknown profile: {profile}")
+        if profile == "custom":
+            return _validate_settings(self.read_custom(write=write), self.keys)
+        return _validate_settings(self.profiles[profile]["settings"], self.keys)
+
+    def _build_plan(
+        self, profile: str, active: dict, baseline: dict, overrides: dict
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[str]]:
+        previous_applied = active.get("applied", {})
+        previous_restore = active.get("restore", {})
+        restore: dict[str, str] = {}
+        if active.get("profile") != PROFILE_NONE:
+            for key in list(previous_applied) + list(previous_restore):
+                if key in overrides or key in restore:
+                    continue
+                value = self._baseline_scalar(baseline, key)
+                if value is not None:
+                    restore[key] = value
+        all_entries = {**restore, **overrides}
+        available: dict[str, str] = {}
+        unavailable: list[str] = []
+        for key, value in sorted(all_entries.items()):
+            ok, _ = self._probe_key(key, value)
+            if ok:
+                available[key] = value
+            else:
+                unavailable.append(key)
+        available_restore = {
+            key: value for key, value in restore.items() if key in available
+        }
+        available_overrides = {
+            key: value for key, value in overrides.items() if key in available
+        }
+        return available, available_restore, available_overrides, unavailable
+
+    def _sysctl_config_for(self, available: dict[str, str]) -> str:
+        lines = [SYSCTL_HEADER]
+        for key, value in sorted(available.items()):
+            if self.keys[key]["kind"] == "sysctl":
+                lines.append(f"{key} = {value}\n")
+        return "".join(lines)
+
+    def apply(self, profile: str, dry_run: bool = False, boot: bool = False) -> dict:
+        if profile not in self.profiles:
+            raise ProfileError(f"unknown profile: {profile}")
+        if not dry_run and os.geteuid() != 0:
+            raise ProfileError("applying a profile requires root")
+        overrides = self._custom_or_profile_settings(profile, write=not dry_run)
+        active = self.load_active(write=not dry_run)
+        baseline = self.load_baseline(write=not dry_run)
+        baseline, _ = self._rebaseline_if_needed(baseline, active, write=not dry_run)
+        available, available_restore, available_overrides, unavailable = (
+            self._build_plan(profile, active, baseline, overrides)
+        )
+        persistent_restore = {
+            key: value
+            for key, value in available_restore.items()
+            if value != self.keys[key]["default"]
+        }
+        config_entries = {**persistent_restore, **available_overrides}
+        if unavailable and not dry_run:
+            print(
+                "Unavailable on this kernel: " + ", ".join(sorted(unavailable)),
+                file=sys.stderr,
+            )
+        config = self._sysctl_config_for(config_entries)
+        if dry_run:
+            print(f"Profile: {profile} ({PROFILE_NAMES.get(profile, profile)})")
+            print(config, end="")
+            for key, value in sorted(config_entries.items()):
+                if self.keys[key]["kind"] == "sysfs":
+                    print(f"# sysfs: {key} = {value}")
+            if unavailable:
+                print("# Unavailable: " + ", ".join(sorted(unavailable)))
+            return {
+                "profile": profile,
+                "available": available,
+                "unavailable": unavailable,
+            }
+        self.write_atomic(self.sysctl_file, config)
+        for key, value in sorted(available.items()):
+            self._write_runtime_key(key, value)
+        if (
+            self.root == Path("/")
+            and any(self.keys[key]["kind"] == "sysctl" for key in config_entries)
+            and Path(self.sysctl_bin).is_file()
+        ):
+            subprocess.run(
+                [self.sysctl_bin, "-p", str(self.sysctl_file)],
+                check=True,
+            )
+        active_state = {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "profile": profile,
+            "kernel_release": self.kernel_release,
+            "applied": available_overrides,
+            "restore": persistent_restore,
+            "source": "boot" if boot else "apply",
+            "updated_at": _now(),
+        }
+        self.write_atomic(self.active_file, _json_text(active_state))
+        print(f"Applied MuliOS {profile} profile" + (" at boot" if boot else ""))
+        return {"profile": profile, "available": available, "unavailable": unavailable}
+
+    def reset(self, dry_run: bool = False) -> dict:
+        if not dry_run and os.geteuid() != 0:
+            raise ProfileError("resetting a profile requires root")
+        baseline = self.load_baseline(write=not dry_run)
+        active = self.load_active(write=not dry_run)
+        restore_entries: dict[str, str] = {}
+        if baseline:
+            for key in baseline.get("values", {}):
+                value = self._baseline_scalar(baseline, key)
+                if value is not None:
+                    restore_entries[key] = value
+            for key in baseline.get("sysfs", {}):
+                value = self._baseline_scalar(baseline, key)
+                if value is not None:
+                    restore_entries[key] = value
+        if dry_run:
+            print("Reset MuliOS profile (dry run)")
+            print(f"Active profile: {active.get('profile', PROFILE_NONE)}")
+            for key, value in sorted(restore_entries.items()):
+                print(f"restore {key} = {value}")
+            if self.sysctl_file.exists():
+                print(f"remove {self.sysctl_file}")
+            return {"restore": restore_entries}
+        if baseline:
+            for key, value in sorted(baseline.get("values", {}).items()):
+                self._write_runtime_key(key, value)
+            self._restore_sysfs_baseline(baseline)
+        if self.sysctl_file.exists():
+            self.sysctl_file.unlink()
+        active_state = {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "profile": PROFILE_NONE,
+            "kernel_release": self.kernel_release,
+            "applied": {},
+            "restore": {},
+            "source": "reset",
+            "updated_at": _now(),
+        }
+        self.write_atomic(self.active_file, _json_text(active_state))
+        if self.root == Path("/") and Path(self.sysctl_bin).is_file():
+            # Runtime values were restored directly; sysctl -p would re-read an
+            # already removed file, so no subprocess is required here.
+            pass
+        print("Reset MuliOS profile")
+        return {"restore": restore_entries}
+
+    def diff(self, profile: str) -> list[str]:
+        if profile not in self.profiles:
+            raise ProfileError(f"unknown profile: {profile}")
+        active = self.load_active(write=False)
+        overrides = self._custom_or_profile_settings(profile, write=False)
+        baseline = self.load_baseline(write=False)
+        if baseline is None:
+            baseline = self.capture_baseline(
+                previous=None, active=active, reason="diff"
+            )
+        previous_applied = active.get("applied", {})
+        previous_restore = active.get("restore", {})
+        keys = sorted(set(previous_applied) | set(previous_restore) | set(overrides))
+        lines = []
+        for key in keys:
+            before = self.read_key(key)
+            if before is None:
+                before = previous_applied.get(key, "unavailable")
+            if key in overrides:
+                after = overrides[key]
+            elif key in previous_restore:
+                after = previous_restore[key]
+            else:
+                after = self._baseline_scalar(baseline, key) or before
+            if before != after:
+                unit = self.keys[key].get("unit", "")
+                suffix = f" {unit}" if unit else ""
+                lines.append(f"{key}: {before} -> {after}{suffix}")
+        return lines
+
+    # -- custom ------------------------------------------------------------
+    def set_custom(self, items: list[str], unset: list[str] | None = None) -> int:
+        if os.geteuid() != 0:
+            raise ProfileError("editing custom settings requires root")
+        settings = self.read_custom(write=True)
+        for item in items:
+            if "=" not in item:
+                raise ProfileError(f"expected KEY=VALUE, got {item}")
+            key, value = item.split("=", 1)
+            settings[key] = value
+        for key in unset or []:
+            if key not in self.keys:
+                raise ProfileError(f"unsupported kernel setting: {key}")
+            settings.pop(key, None)
+        settings = _validate_settings(settings, self.keys)
+        state = {"schema_version": STATE_SCHEMA_VERSION, "values": settings}
+        self.write_atomic(self.custom_file, _json_text(state))
+        print(f"Saved {len(settings)} custom settings")
+        return len(settings)
+
+    # -- export / import ---------------------------------------------------
+    def export_state(self) -> dict:
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "exported_by": "mulios-profile",
+            "target_kernel": self.schema.get("target_kernel"),
+            "active": self.load_active(write=False),
+            "baseline": self.load_baseline(write=False),
+            "custom": self.load_custom(write=False),
+        }
+
+    def import_state(
+        self, path: Path, dry_run: bool = False, apply_active: bool = True
+    ) -> dict:
+        data = self._read_json(path, None)
+        if data is None:
+            raise ProfileError(f"import file not found: {path}")
+        if not isinstance(data, dict):
+            raise ProfileError("import file must be a JSON object")
+        if data.get("schema_version") != STATE_SCHEMA_VERSION:
+            raise ProfileError("unsupported import schema version")
+        active = self._normalize_active(data.get("active"))
+        baseline_raw = data.get("baseline")
+        baseline = (
+            self._normalize_baseline(baseline_raw) if baseline_raw is not None else None
+        )
+        custom = self._normalize_custom(data.get("custom"))
+        if (
+            active.get("profile") != PROFILE_NONE
+            and active.get("profile") not in self.profiles
+        ):
+            raise ProfileError(
+                f"import has unknown active profile: {active.get('profile')}"
+            )
+        if dry_run:
+            print("Import MuliOS profile state (dry run)")
+            print(f"Active profile: {active.get('profile', PROFILE_NONE)}")
+            print(
+                f"Baseline keys: {len(baseline.get('values', {})) if baseline else 0}"
+            )
+            print(f"Custom keys: {len(custom.get('values', {}))}")
+            return {"active": active, "baseline": baseline, "custom": custom}
+        if os.geteuid() != 0:
+            raise ProfileError("importing profile state requires root")
+        if baseline is not None:
+            self.write_atomic(self.baseline_file, _json_text(baseline))
+        else:
+            if self.baseline_file.exists():
+                self.baseline_file.unlink()
+        self.write_atomic(self.custom_file, _json_text(custom))
+        self.write_atomic(self.active_file, _json_text(active))
+        if apply_active and active.get("profile") != PROFILE_NONE:
+            self.apply(active["profile"])
+        print("Imported MuliOS profile state")
+        return {"active": active, "baseline": baseline, "custom": custom}
+
+    # -- doctor ------------------------------------------------------------
+    def kernel_config_path(self) -> Path | None:
+        override = os.environ.get("MULIOS_PROFILE_KERNEL_CONFIG")
+        if override:
+            path = Path(override)
+            return path if path.is_file() else None
+        candidates = [
+            self.root / "boot" / f"config-{self.kernel_release}",
+            self.root / "lib/modules" / self.kernel_release / "build" / ".config",
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        proc_config = self.root / "proc/config.gz"
+        if proc_config.is_file():
+            return proc_config
+        return None
+
+    def read_kernel_config(self) -> tuple[str | None, dict[str, str]]:
+        path = self.kernel_config_path()
+        if path is None:
+            return None, {}
+        try:
+            if path.name == "config.gz":
+                text = gzip.decompress(path.read_bytes()).decode("utf-8", "replace")
+            else:
+                text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return str(path), {"__error__": str(exc)}
+        config: dict[str, str] = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("CONFIG_") and "=" in line:
+                name, value = line.split("=", 1)
+                config[name] = value.strip()
+            elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+                name = line[2 : -len(" is not set")].strip()
+                config[name] = "n"
+        return str(path), config
+
+    def _missing_kernel_requirements(
+        self, key: str, config: dict[str, str]
+    ) -> list[str]:
+        if not config:
+            return []
+        missing = []
+        for requirement in self.keys[key].get("requires", []):
+            kind = requirement.get("kind")
+            if kind == "kernel":
+                symbol = requirement["symbol"]
+                if config.get(symbol) not in ("y", "m"):
+                    missing.append(symbol)
+            elif kind == "kernel_any":
+                symbols = requirement.get("symbols", [])
+                if symbols and not any(config.get(s) in ("y", "m") for s in symbols):
+                    missing.extend(symbols)
+        return missing
+
+    def _conflicting_sysctl_files(self) -> dict[str, list[str]]:
+        conflicts: dict[str, list[str]] = {}
+        schema_sysctls = {
+            key for key, spec in self.keys.items() if spec["kind"] == "sysctl"
+        }
+        candidates: list[tuple[str, Path]] = [
+            ("/etc/sysctl.conf", self.root / "etc/sysctl.conf"),
+        ]
+        for directory in (
+            "etc/sysctl.d",
+            "run/sysctl.d",
+            "usr/lib/sysctl.d",
+        ):
+            base = self.root / directory
+            if base.is_dir():
+                for path in sorted(base.glob("*.conf")):
+                    relative = "/" + str(path.relative_to(self.root))
+                    if relative == "/etc/sysctl.d/90-mulios-profile.conf":
+                        continue
+                    candidates.append((relative, path))
+        for label, path in candidates:
+            if not path.is_file():
+                continue
+            found = []
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                line = line.split("#", 1)[0].strip()
+                if "=" not in line:
+                    continue
+                key = line.split("=", 1)[0].strip()
+                if key in schema_sysctls and key not in found:
+                    found.append(key)
+            if found:
+                conflicts[label] = found
+        return conflicts
+
+    def _profile_service_enabled(self) -> str:
+        link = (
+            self.root
+            / "etc/systemd/system/multi-user.target.wants/mulios-profile.service"
+        )
+        if link.exists() or link.is_symlink():
+            return "enabled"
+        if self.root == Path("/") and Path(self.systemctl_bin).is_file():
+            try:
+                result = subprocess.run(
+                    [self.systemctl_bin, "is-enabled", "mulios-profile.service"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                state = result.stdout.strip()
+                if state:
+                    return state
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return "not detected"
+
+    def mshield_status(self, config: dict[str, str]) -> dict:
+        lsm_text = self._read_text(self.root / "sys/kernel/security/lsm")
+        lsm_list = [
+            part.strip() for part in (lsm_text or "").split(",") if part.strip()
+        ]
+        cmdline = self._read_text(self.root / "proc/cmdline") or ""
+        boot_params = {}
+        for token in cmdline.split():
+            if token.startswith("mshield.") and "=" in token:
+                name, value = token.split("=", 1)
+                boot_params[name] = value
+        log_text = self.kernel_log_text
+        if log_text is None:
+            if self.root == Path("/") and Path(self.dmesg_bin).is_file():
+                try:
+                    result = subprocess.run(
+                        [self.dmesg_bin],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    log_text = result.stdout
+                except (OSError, subprocess.SubprocessError):
+                    log_text = ""
+            else:
+                log_text = ""
+        effective: dict[str, str] = {}
+        floor: dict[str, str] = {}
+        for line in log_text.splitlines():
+            if "MShield" not in line:
+                continue
+            lower = line.lower()
+            for scope_key in ("ptrace_scope", "read_scope"):
+                match = re.search(rf"{scope_key}\s*[=:]\s*(\d+)", line)
+                if not match:
+                    match = re.search(rf"{scope_key}\s+(\d+)", line)
+                if not match:
+                    continue
+                if "floor" in lower:
+                    floor[scope_key] = match.group(1)
+                elif "effective" in lower:
+                    effective[scope_key] = match.group(1)
+        return {
+            "lsm_list": lsm_list,
+            "lsm_text": lsm_text,
+            "mshield_active": "mshield" in lsm_list,
+            "boot_params": boot_params,
+            "effective": effective,
+            "floor": floor,
+            "selinux_compiled": (
+                "y" if config.get("CONFIG_SECURITY_SELINUX") == "y" else "unknown"
+            ),
+            "lsm_config": config.get("CONFIG_LSM", "").strip('"') if config else "",
+        }
+
+    def collect_doctor(self) -> dict:
+        config_path, config = self.read_kernel_config()
+        active = self.load_active(write=False)
+        baseline = self.load_baseline(write=False)
+        custom = self.load_custom(write=False)
+        key_rows = []
+        unavailable = []
+        for key in self.keys:
+            values = self.read_key_values(key)
+            missing_requires = self._missing_kernel_requirements(key, config)
+            if values:
+                value_text = ", ".join(
+                    f"{path}={value}" for path, value in values.items()
+                )
+                state = "ok"
+            else:
+                state = "unavailable"
+                unavailable.append(key)
+                value_text = ""
+            if missing_requires:
+                state += (
+                    " (kernel symbols missing: " + ", ".join(missing_requires) + ")"
+                )
+            key_rows.append((key, state, value_text))
+        return {
+            "kernel_release": self.kernel_release,
+            "schema_version": self.schema.get("schema_version"),
+            "target_kernel": self.schema.get("target_kernel"),
+            "active": active,
+            "baseline": baseline,
+            "custom_keys": len(custom.get("values", {})),
+            "config_path": config_path,
+            "config": config,
+            "keys": key_rows,
+            "unavailable": unavailable,
+            "conflicts": self._conflicting_sysctl_files(),
+            "service": self._profile_service_enabled(),
+            "mshield": self.mshield_status(config),
+            "state_files": {
+                "active": "present" if self.active_file.is_file() else "missing",
+                "baseline": "present" if self.baseline_file.is_file() else "missing",
+                "custom": "present" if self.custom_file.is_file() else "missing",
+            },
+        }
+
+    def doctor_text(self) -> str:
+        info = self.collect_doctor()
+        lines = ["MuliOS profile doctor"]
+        lines.append(f"Kernel: {info['kernel_release']}")
+        lines.append(
+            f"Schema: version {info['schema_version']} (target {info['target_kernel']})"
+        )
+        active = info["active"]
+        active_profile = active.get("profile", PROFILE_NONE)
+        applied_count = len(active.get("applied", {}))
+        restore_count = len(active.get("restore", {}))
+        lines.append(
+            f"Active profile: {active_profile} "
+            f"(applied keys: {applied_count}, restore keys: {restore_count})"
+        )
+        baseline = info["baseline"]
+        if baseline:
+            baseline_release = baseline.get("kernel_release") or "unknown"
+            rebaseline_note = ""
+            if baseline.get("kernel_release") != self.kernel_release:
+                rebaseline_note = (
+                    f" (rebaseline needed: {baseline_release} -> {self.kernel_release})"
+                )
+            lines.append(
+                f"Baseline: kernel {baseline_release}, "
+                f"captured {baseline.get('captured_at') or 'unknown'}, "
+                f"source {baseline.get('source')}{rebaseline_note}"
+            )
+        else:
+            lines.append("Baseline: not captured (captured on first apply)")
+        lines.append(
+            "State files: active={active}, baseline={baseline}, custom={custom}".format(
+                **info["state_files"]
+            )
+        )
+        if info["config_path"]:
+            lines.append(f"Kernel config: {info['config_path']}")
+        else:
+            lines.append(
+                "Kernel config: unavailable (pass MULIOS_PROFILE_KERNEL_CONFIG)"
+            )
+        lines.append("Keys:")
+        for key, state, value_text in info["keys"]:
+            suffix = f" [{value_text}]" if value_text else ""
+            lines.append(f"  {key}: {state}{suffix}")
+        if info["unavailable"]:
+            lines.append("Unavailable keys: " + ", ".join(info["unavailable"]))
+        else:
+            lines.append("Unavailable keys: none")
+        mshield = info["mshield"]
+        if mshield["lsm_text"] is None:
+            lines.append("MShield: unknown (LSM list file not available)")
+        elif mshield["mshield_active"]:
+            lines.append("MShield: active (mshield listed in /sys/kernel/security/lsm)")
+        else:
+            reported = mshield["lsm_text"] or "empty"
+            lines.append(
+                "MShield: not active (mshield not listed in /sys/kernel/security/lsm; "
+                f"reported list: {reported})"
+            )
+        if mshield["boot_params"]:
+            params = ", ".join(
+                f"{key}={value}"
+                for key, value in sorted(mshield["boot_params"].items())
+            )
+            lines.append(f"MShield boot request: {params}")
+        else:
+            lines.append("MShield boot request: none")
+        if mshield["effective"]:
+            effective = ", ".join(
+                f"{key}={value}" for key, value in sorted(mshield["effective"].items())
+            )
+            lines.append(f"MShield log effective scope: {effective}")
+        if mshield["floor"]:
+            floor = ", ".join(
+                f"{key}={value}" for key, value in sorted(mshield["floor"].items())
+            )
+            lines.append(f"MShield compiled floor: {floor}")
+        else:
+            lines.append(
+                "MShield compiled floor: unknown (not reported in available log)"
+            )
+        if mshield["lsm_config"]:
+            lines.append(f"LSM order (CONFIG_LSM): {mshield['lsm_config']}")
+            lines.append(
+                "ptrace precedence: every active LSM must allow; with this order "
+                "Yama runs before MShield, and Yama PR_SET_PTRACER exceptions do "
+                "not bypass MShield."
+            )
+        if mshield["selinux_compiled"] == "y":
+            active_lsms = mshield["lsm_list"]
+            if active_lsms and "selinux" not in active_lsms:
+                lines.append(
+                    "SELinux: compiled but not selected by CONFIG_LSM; "
+                    "no SELinux policy is verified by MuliOS."
+                )
+            else:
+                lines.append(
+                    "SELinux: compiled; selection in the active LSM list is not verified."
+                )
+        lines.append("Conflicts:")
+        if info["conflicts"]:
+            for path, keys in sorted(info["conflicts"].items()):
+                lines.append(f"  {path}: {', '.join(keys)}")
+        else:
+            lines.append("  no other sysctl files define profile keys")
+        tuned_detected = (self.root / "etc/tuned").exists() or (
+            self.root / "etc/systemd/system/multi-user.target.wants/tuned.service"
+        ).exists()
+        lines.append(
+            "  tuned: "
+            + (
+                "configuration/service present; sysctl precedence may conflict"
+                if tuned_detected
+                else "not detected"
+            )
+        )
+        gamemode_config = self.root / "etc/gamemode.ini"
+        gamemode_note = "not detected"
+        if gamemode_config.is_file():
+            try:
+                text = gamemode_config.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            if re.search(r"(?m)^\s*(start|end)\s*=", text):
+                gamemode_note = (
+                    "custom start/end hooks present; check for duplicate hooks"
+                )
+            else:
+                gamemode_note = (
+                    "configuration present (no custom start/end hooks detected)"
+                )
+        lines.append(f"  gamemode: {gamemode_note}")
+        lines.append(f"Profile service: {info['service']}")
+        return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
@@ -198,32 +1341,86 @@ def main() -> int:
     describe = commands.add_parser("describe")
     describe.add_argument("profile", choices=PROFILES)
 
-    apply = commands.add_parser("apply")
-    apply.add_argument("profile", choices=PROFILES)
-    apply.add_argument("--dry-run", action="store_true")
-    apply.add_argument("--boot", action="store_true")
+    apply_parser = commands.add_parser("apply")
+    apply_parser.add_argument("profile", nargs="?", choices=PROFILES)
+    apply_parser.add_argument("--dry-run", action="store_true")
+    apply_parser.add_argument("--boot", action="store_true")
 
     custom = commands.add_parser("custom")
     custom.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
-    args = parser.parse_args()
+    custom.add_argument("--unset", action="append", default=[], metavar="KEY")
 
+    reset = commands.add_parser("reset")
+    reset.add_argument("--dry-run", action="store_true")
+
+    diff = commands.add_parser("diff")
+    diff.add_argument("profile", choices=PROFILES)
+
+    commands.add_parser("doctor")
+
+    commands.add_parser("export")
+
+    import_parser = commands.add_parser("import")
+    import_parser.add_argument("file")
+    import_parser.add_argument("--dry-run", action="store_true")
+    import_parser.add_argument("--no-apply", action="store_true")
+
+    args = parser.parse_args(argv)
+    engine = Engine()
     try:
         if args.command == "list":
-            print("\n".join(PROFILES))
+            print("\n".join(engine.profiles))
         elif args.command == "show":
-            settings = read_custom() if args.profile == "custom" else PROFILES[args.profile]
+            settings = (
+                engine.read_custom()
+                if args.profile == "custom"
+                else engine.profiles[args.profile]["settings"]
+            )
             print(json.dumps(settings, indent=2, sort_keys=True))
         elif args.command == "describe":
-            print(PROFILE_DESCRIPTIONS[args.profile])
+            print(engine.profiles[args.profile]["description"])
         elif args.command == "apply":
             if args.boot:
-                active = read_json(ACTIVE_FILE, {"profile": "casual"})
-                profile = active.get("profile", "casual")
+                if not engine.active_file.exists():
+                    profile = "casual"
+                else:
+                    active = engine.load_active(write=False)
+                    profile = active.get("profile", "casual")
+                if profile == PROFILE_NONE:
+                    print("No profile active; nothing to apply at boot")
+                    return 0
+                if profile not in PROFILES:
+                    raise ProfileError(f"unknown active profile: {profile}")
             else:
                 profile = args.profile
-            apply_profile(profile, args.dry_run, args.boot)
+                if profile is None:
+                    parser.error("apply requires a profile unless --boot is used")
+            engine.apply(profile, dry_run=args.dry_run, boot=args.boot)
+        elif args.command == "custom":
+            engine.set_custom(args.set, unset=args.unset)
+        elif args.command == "reset":
+            engine.reset(dry_run=args.dry_run)
+        elif args.command == "diff":
+            lines = engine.diff(args.profile)
+            print("\n".join(lines) if lines else "No differences")
+        elif args.command == "doctor":
+            print(engine.doctor_text())
+        elif args.command == "export":
+            print(json.dumps(engine.export_state(), indent=2, sort_keys=True))
+        elif args.command == "import":
+            data = engine.import_state(
+                Path(args.file),
+                dry_run=args.dry_run,
+                apply_active=not args.no_apply,
+            )
+            if (
+                args.no_apply
+                and not args.dry_run
+                and data.get("active", {}).get("profile") not in (None, PROFILE_NONE)
+            ):
+                print("Run mulios-profile apply " + str(data["active"]["profile"]))
         else:
-            set_custom(args.set)
+            parser.error("unknown command")
     except (ProfileError, OSError, subprocess.CalledProcessError) as exc:
         print(f"mulios-profile: {exc}", file=sys.stderr)
         return 2

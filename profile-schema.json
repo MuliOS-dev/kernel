@@ -1,0 +1,302 @@
+{
+  "schema_version": 1,
+  "state_schema_version": 1,
+  "target_kernel": "7.2.3-MULIOS",
+  "keys": {
+    "vm.swappiness": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 200,
+      "unit": "percent",
+      "default": "60",
+      "description": "Swap aggressiveness. Higher values prefer moving anonymous pages to swap.",
+      "rationale": "Low values keep hot anonymous memory in RAM for games and AI jobs; balanced values suit general desktop use.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_MMU"}
+      ]
+    },
+    "vm.dirty_background_ratio": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 100,
+      "unit": "percent",
+      "default": "10",
+      "description": "Percentage of system memory at which background writeback starts.",
+      "rationale": "Lower thresholds start writeback earlier and reduce interactive stalls under heavy writes.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_BLOCK"}
+      ]
+    },
+    "vm.dirty_ratio": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 100,
+      "unit": "percent",
+      "default": "20",
+      "description": "Percentage of system memory at which processes are forced to write back dirty data.",
+      "rationale": "Keep this above vm.dirty_background_ratio; lower caps bound worst-case writeback stalls.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_BLOCK"}
+      ]
+    },
+    "vm.vfs_cache_pressure": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 1000,
+      "unit": "percent",
+      "default": "100",
+      "description": "Tendency to reclaim dentry and inode caches instead of page cache.",
+      "rationale": "Lower values keep directory metadata cached on interactive systems; 100 is balanced.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_MMU"}
+      ]
+    },
+    "vm.max_map_count": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 65530,
+      "max": 2147483647,
+      "unit": "maps",
+      "default": "65530",
+      "description": "Maximum number of memory map areas a process may create.",
+      "rationale": "Games, containers, and AI runtimes map many shared libraries and buffers; 1048576 is a common compatibility value.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_MMU"}
+      ]
+    },
+    "vm.compaction_proactiveness": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 100,
+      "unit": "percent",
+      "default": "20",
+      "description": "How aggressively the kernel proactively compacts memory to create high-order free pages.",
+      "rationale": "0 disables proactive compaction to avoid background CPU work during latency-sensitive workloads.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_COMPACTION"}
+      ]
+    },
+    "net.core.busy_poll": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 1000000,
+      "unit": "microseconds",
+      "default": "0",
+      "description": "Time in microseconds a socket may busy-poll for network packets.",
+      "rationale": "A small non-zero value can reduce network latency for low-latency gaming or streaming; 0 keeps default behavior.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_NET_RX_BUSY_POLL"}
+      ]
+    },
+    "kernel.dmesg_restrict": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "unit": "boolean",
+      "default": "0",
+      "description": "Restrict access to the kernel log buffer to privileged users.",
+      "rationale": "Reduces kernel address and hardware information leaks to unprivileged processes.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_PRINTK"}
+      ]
+    },
+    "kernel.kptr_restrict": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 2,
+      "unit": "level",
+      "default": "0",
+      "description": "Hide kernel pointers printed in logs and procfs interfaces.",
+      "rationale": "Level 2 hides kernel pointers even from privileged contexts without CAP_SYSLOG.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_KALLSYMS"}
+      ]
+    },
+    "kernel.perf_event_paranoid": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": -1,
+      "max": 4,
+      "unit": "level",
+      "default": "2",
+      "description": "Controls unprivileged access to performance monitoring events.",
+      "rationale": "Level 3 disallows unprivileged performance events that can leak cross-process timing information.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_PERF_EVENTS"}
+      ]
+    },
+    "kernel.yama.ptrace_scope": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 3,
+      "unit": "level",
+      "default": "0",
+      "description": "Yama ptrace scope. Level 1 restricts ptrace to descendants unless a process opts in.",
+      "rationale": "Restricts cross-process inspection while leaving same-user debugging and crash reporters usable through Yama exceptions.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_SECURITY_YAMA"}
+      ]
+    },
+    "kernel.split_lock_mitigate": {
+      "kind": "sysctl",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "unit": "boolean",
+      "default": "1",
+      "description": "x86 split-lock detection and mitigation policy. 0 disables the performance penalty for split locks.",
+      "rationale": "Kept at the safe default 1 in presets. Available only to custom profiles because 0 can hide unstable or slow legacy code.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_X86_BUS_LOCK_DETECT"}
+      ]
+    },
+    "cpu.epp": {
+      "kind": "sysfs",
+      "type": "enum",
+      "values": ["default", "performance", "balance_performance", "balance_power", "power"],
+      "default": "default",
+      "unit": "policy",
+      "path": "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference",
+      "available_path": "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_available_preferences",
+      "description": "CPU energy-performance preference exposed through cpufreq sysfs.",
+      "rationale": "Performance favors responsiveness for gaming and compute; balance_power favors battery life on laptops.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_CPU_FREQ"},
+        {"kind": "kernel_any", "symbols": ["CONFIG_X86_AMD_PSTATE", "CONFIG_X86_INTEL_PSTATE"]}
+      ]
+    },
+    "pcie.aspm": {
+      "kind": "sysfs",
+      "type": "enum",
+      "values": ["default", "performance", "powersave"],
+      "default": "default",
+      "unit": "policy",
+      "path": "/sys/module/pcie_aspm/parameters/policy",
+      "description": "PCIe Active State Power Management policy.",
+      "rationale": "Performance disables ASPM link power saving for lower latency; powersave favors power saving on laptops.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_PCIEASPM"}
+      ]
+    },
+    "zswap.enabled": {
+      "kind": "sysfs",
+      "type": "enum",
+      "values": ["Y", "N"],
+      "default": "Y",
+      "unit": "boolean",
+      "path": "/sys/module/zswap/parameters/enabled",
+      "description": "Enable or disable the zswap compressed swap cache at runtime.",
+      "rationale": "Zswap is enabled in the MuliOS kernel config. Presets keep the default; custom profiles can change it.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_ZSWAP"}
+      ]
+    }
+  },
+  "profiles": {
+    "gaming": {
+      "name": "Gaming",
+      "description": "Favors lower swap pressure, faster writeback, low-latency networking, and CPU/PCIe performance for interactive, latency-sensitive workloads.",
+      "settings": {
+        "vm.swappiness": "10",
+        "vm.dirty_background_ratio": "5",
+        "vm.dirty_ratio": "15",
+        "vm.vfs_cache_pressure": "50",
+        "vm.max_map_count": "1048576",
+        "vm.compaction_proactiveness": "0",
+        "net.core.busy_poll": "50",
+        "cpu.epp": "performance",
+        "pcie.aspm": "performance"
+      }
+    },
+    "code": {
+      "name": "Code",
+      "description": "Balances memory reclaim and writeback for development tools, builds, containers, and virtual machines.",
+      "settings": {
+        "vm.swappiness": "30",
+        "vm.dirty_background_ratio": "10",
+        "vm.dirty_ratio": "20",
+        "vm.vfs_cache_pressure": "100",
+        "vm.max_map_count": "1048576",
+        "cpu.epp": "balance_performance"
+      }
+    },
+    "ai": {
+      "name": "AI",
+      "description": "Keeps swap pressure low, raises map limits for large runtimes, and favors CPU and PCIe performance for compute workloads.",
+      "settings": {
+        "vm.swappiness": "10",
+        "vm.dirty_background_ratio": "5",
+        "vm.dirty_ratio": "15",
+        "vm.vfs_cache_pressure": "100",
+        "vm.max_map_count": "1048576",
+        "cpu.epp": "performance",
+        "pcie.aspm": "performance"
+      }
+    },
+    "study": {
+      "name": "Study",
+      "description": "Uses balanced memory reclaim and writeback with power-oriented CPU and PCIe policies for browsing, documents, and laptop use.",
+      "settings": {
+        "vm.swappiness": "60",
+        "vm.dirty_background_ratio": "10",
+        "vm.dirty_ratio": "20",
+        "vm.vfs_cache_pressure": "100",
+        "cpu.epp": "balance_power",
+        "pcie.aspm": "powersave"
+      }
+    },
+    "privacy": {
+      "name": "Privacy",
+      "description": "Restricts kernel log, address, performance-counter, and cross-process inspection access where supported.",
+      "settings": {
+        "vm.swappiness": "60",
+        "kernel.dmesg_restrict": "1",
+        "kernel.kptr_restrict": "2",
+        "kernel.perf_event_paranoid": "3",
+        "kernel.yama.ptrace_scope": "1",
+        "cpu.epp": "balance_power"
+      }
+    },
+    "casual": {
+      "name": "Casual",
+      "description": "Uses balanced memory reclaim, writeback, and cache pressure for everyday workloads.",
+      "settings": {
+        "vm.swappiness": "60",
+        "vm.dirty_background_ratio": "10",
+        "vm.dirty_ratio": "20",
+        "vm.vfs_cache_pressure": "100",
+        "cpu.epp": "balance_performance"
+      }
+    },
+    "custom": {
+      "name": "Custom",
+      "description": "Applies validated runtime values stored in the custom profile.",
+      "settings": {},
+      "user_defined": true
+    }
+  }
+}
