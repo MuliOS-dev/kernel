@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Validate the single MuliOS universal kernel configuration."""
+
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 
 UNIVERSAL_SYMBOL = "CONFIG_MULIOS_UNIVERSAL"
 LEGACY_SYMBOLS = (
@@ -48,7 +49,7 @@ COMMON_MODULE_SUPPORT = (
 )
 KCONFIG_SOURCE = 'source "kernel/mulios/Kconfig"'
 UPSTREAM_RELEASE_LINE = 'echo "${KERNELVERSION}${file_localversion}${config_localversion}${LOCALVERSION}${scm_version}"'
-RELEASE_IDENTITY = r'''# MuliOS release identity for the one universal kernel.
+RELEASE_IDENTITY = r"""# MuliOS release identity for the one universal kernel.
 if [ -f include/config/auto.conf ] && grep -q '^CONFIG_MULIOS_UNIVERSAL=y$' include/config/auto.conf; then
     if [ -z "${KERNELVERSION:-}" ]; then
         echo "setlocalversion: KERNELVERSION is empty; cannot build a MuliOS release" >&2
@@ -57,7 +58,7 @@ if [ -f include/config/auto.conf ] && grep -q '^CONFIG_MULIOS_UNIVERSAL=y$' incl
     printf -- '%s-MULIOS\n' "$KERNELVERSION"
     exit 0
 fi
-'''
+"""
 
 
 class ConfigError(ValueError):
@@ -69,7 +70,11 @@ def parse_config(path: Path) -> list[str]:
         raise ConfigError(f"kernel config not found: {path}")
     lines = path.read_text(encoding="utf-8").splitlines()
     for symbol in (UNIVERSAL_SYMBOL, *LEGACY_SYMBOLS):
-        matches = [line for line in lines if line.startswith(symbol + "=") or line == f"# {symbol} is not set"]
+        matches = [
+            line
+            for line in lines
+            if line.startswith(symbol + "=") or line == f"# {symbol} is not set"
+        ]
         if len(matches) > 1:
             raise ConfigError(f"duplicate {symbol} entries in {path}")
     return lines
@@ -90,27 +95,41 @@ def validate_config(path: Path) -> None:
         raise ConfigError("ERROR: CONFIG_MULIOS_UNIVERSAL=y is required.")
     for symbol in LEGACY_SYMBOLS:
         if value_of(lines, symbol) == "y":
-            raise ConfigError(f"ERROR: legacy edition selector {symbol} must not be enabled.")
+            raise ConfigError(
+                f"ERROR: legacy edition selector {symbol} must not be enabled."
+            )
 
     for symbol in NVIDIA_DKMS_REQUIRED:
         if value_of(lines, symbol) != "y":
             raise ConfigError(f"ERROR: NVIDIA DKMS build support requires {symbol}=y.")
     for symbol in COMMON_REQUIRED:
         if value_of(lines, symbol) != "y":
-            raise ConfigError(f"ERROR: shared hardware/filesystem support {symbol}=y is required.")
+            raise ConfigError(
+                f"ERROR: shared hardware/filesystem support {symbol}=y is required."
+            )
     for symbol in COMMON_MODULE_SUPPORT:
         if value_of(lines, symbol) not in {"y", "m"}:
-            raise ConfigError(f"ERROR: shared hardware/filesystem support {symbol} must be enabled.")
+            raise ConfigError(
+                f"ERROR: shared hardware/filesystem support {symbol} must be enabled."
+            )
 
     if value_of(lines, "CONFIG_SECURITY") != "y":
         raise ConfigError("ERROR: CONFIG_SECURITY=y is required for MShield.")
     if value_of(lines, "CONFIG_SECURITY_MSHIELD") != "y":
-        raise ConfigError("ERROR: CONFIG_SECURITY_MSHIELD=y is required for the universal kernel.")
+        raise ConfigError(
+            "ERROR: CONFIG_SECURITY_MSHIELD=y is required for the universal kernel."
+        )
     if value_of(lines, "CONFIG_PROC_KCORE") != "n":
-        raise ConfigError("ERROR: CONFIG_PROC_KCORE must remain disabled in MuliOS kernels.")
+        raise ConfigError(
+            "ERROR: CONFIG_PROC_KCORE must remain disabled in MuliOS kernels."
+        )
 
     lsm = [line for line in lines if line.startswith("CONFIG_LSM=")]
-    if len(lsm) != 1 or not lsm[0].startswith('CONFIG_LSM="') or "mshield" not in lsm[0].split('"', 2)[1].split(","):
+    if (
+        len(lsm) != 1
+        or not lsm[0].startswith('CONFIG_LSM="')
+        or "mshield" not in lsm[0].split('"', 2)[1].split(",")
+    ):
         raise ConfigError("ERROR: active CONFIG_LSM must include mshield.")
 
 
@@ -121,7 +140,10 @@ def configure_config(path: Path) -> None:
     output = [
         line
         for line in lines
-        if not any(line.startswith(symbol + "=") or line == f"# {symbol} is not set" for symbol in managed)
+        if not any(
+            line.startswith(symbol + "=") or line == f"# {symbol} is not set"
+            for symbol in managed
+        )
     ]
     output.extend((f"{UNIVERSAL_SYMBOL}=y", 'CONFIG_LOCALVERSION=""'))
     path.write_text("\n".join(output) + "\n", encoding="utf-8")
@@ -142,25 +164,43 @@ def install(kernel_src: Path, kconfig: Path) -> None:
     if init_text.count(KCONFIG_SOURCE) > 1:
         raise ConfigError(f"duplicate MuliOS Kconfig source in {init_kconfig}")
     if KCONFIG_SOURCE not in init_text:
-        init_kconfig.write_text(init_text.rstrip() + "\n\n" + KCONFIG_SOURCE + "\n", encoding="utf-8")
+        init_kconfig.write_text(
+            init_text.rstrip() + "\n\n" + KCONFIG_SOURCE + "\n", encoding="utf-8"
+        )
 
     version_text = setlocalversion.read_text(encoding="utf-8")
     marker = "# MuliOS release identity for the one universal kernel."
     if marker in version_text:
-        version_text = re.sub(re.escape(marker) + r"[\s\S]*?(?=" + re.escape(UPSTREAM_RELEASE_LINE) + r")", "", version_text, count=1)
+        version_text = re.sub(
+            re.escape(marker)
+            + r"[\s\S]*?(?="
+            + re.escape(UPSTREAM_RELEASE_LINE)
+            + r")",
+            "",
+            version_text,
+            count=1,
+        )
     elif re.search(r"(?m)^# MuliOS release identity[^\n]*\n", version_text):
         # Replace the previous edition-specific release suffix block when
         # upgrading an already prepared source tree.
         start = re.search(r"(?m)^# MuliOS release identity[^\n]*\n", version_text)
         end = version_text.find(UPSTREAM_RELEASE_LINE, start.end())
         if end < 0:
-            raise ConfigError(f"cannot find upstream release output after old MuliOS block in {setlocalversion}")
-        version_text = version_text[:start.start()] + version_text[end:]
+            raise ConfigError(
+                f"cannot find upstream release output after old MuliOS block in {setlocalversion}"
+            )
+        version_text = version_text[: start.start()] + version_text[end:]
     elif "MuliOS release identity" in version_text:
-        raise ConfigError(f"unrecognized MuliOS release identity block in {setlocalversion}")
+        raise ConfigError(
+            f"unrecognized MuliOS release identity block in {setlocalversion}"
+        )
     if version_text.count(UPSTREAM_RELEASE_LINE) != 1:
-        raise ConfigError(f"cannot find unique upstream release output in {setlocalversion}")
-    version_text = version_text.replace(UPSTREAM_RELEASE_LINE, RELEASE_IDENTITY + "\n" + UPSTREAM_RELEASE_LINE, 1)
+        raise ConfigError(
+            f"cannot find unique upstream release output in {setlocalversion}"
+        )
+    version_text = version_text.replace(
+        UPSTREAM_RELEASE_LINE, RELEASE_IDENTITY + "\n" + UPSTREAM_RELEASE_LINE, 1
+    )
     setlocalversion.write_text(version_text, encoding="utf-8")
 
 
