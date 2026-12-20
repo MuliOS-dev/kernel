@@ -65,12 +65,12 @@ services, and optional groups in `profile-schema.json`:
 
 | Profile | Repo packages | AUR (manual) | Services | Optional groups |
 | --- | --- | --- | --- | --- |
-| Gaming | `steam`, `gamemode`, `mangohud`, `lutris`, `wine`, `vulkan-tools` | `protonup-qt` | none | `streaming`, `32bit` |
-| Code | `base-devel`, `git`, `docker` | none | `docker.service` | `containers` |
-| AI | `python`, `python-pip`, `python-virtualenv`, `python-numpy` | none | none | `amd`, `nvidia`, `jupyter` |
-| Study | `libreoffice-fresh`, `zotero` | none | none | none |
+| Gaming | `steam`, `gamemode`, `mangohud`, `lutris`, `wine`, `vulkan-tools` | `protonup-qt` | none | `streaming`, `32bit`, `sched_ext` |
+| Code | `base-devel`, `git`, `docker` | none | `docker.service` | `containers`, `sched_ext` |
+| AI | `python`, `python-pip`, `python-virtualenv`, `python-numpy` | none | none | `amd`, `nvidia`, `jupyter`, `sched_ext` |
+| Study | `libreoffice-fresh`, `zotero` | none | none | `sched_ext` |
 | Privacy | `firewalld`, `dnscrypt-proxy` | none | `firewalld.service`, `dnscrypt-proxy.service` | `tor` |
-| Casual | none | none | none | none |
+| Casual | none | none | none | `sched_ext` |
 | Custom | none | none | none | none |
 
 `apply` prints the package and service plan. Repo packages are installed with
@@ -82,10 +82,12 @@ offline profile switch is not blocked. Packages from a previous profile are
 never removed. Services from the previous profile are disabled and the new
 profile services are enabled with `systemctl` when `apply` is called explicitly.
 
-`--no-packages` and `--no-services` skip those steps. `apply --boot` (the systemd
-service path) always skips package installation and service changes. The
-installer applies the profile live with `--no-packages --no-services`, then
-installs repo packages inside the target chroot after copy when the network is
+`--no-packages`, `--no-services`, and `--no-scheduler` skip those steps.
+`apply --boot` (the systemd service path) always skips package installation and
+service changes; it still reapplies the profile scheduler selection best-effort
+through `scxctl` when scx_ext tooling is installed. The installer applies the
+profile live with `--no-packages --no-services --no-scheduler`, then installs
+repo packages inside the target chroot after copy when the network is
 available; offline installs log a clear message with the command to run after
 first boot.
 
@@ -95,15 +97,50 @@ enables firewalld and dnscrypt-proxy, but does not overwrite existing DNS
 resolver configuration or firewall rules.
 
 Use `mulios-profile preview <profile> [--json] [--group NAME]` for a read-only
-plan (settings changes, packages, services, cost note, warnings, and removal
-policy) and `mulios-profile status --json` for machine-readable state.
+plan (settings changes, packages, services, scheduler, cost note, warnings, and
+removal policy) and `mulios-profile status --json` for machine-readable state.
+
+### sched_ext scheduler and GameMode hooks
+
+Profiles select an optional sched_ext scheduler in `profile-schema.json`:
+
+| Profile | Scheduler | `scxctl` command |
+| --- | --- | --- |
+| Gaming | `scx_lavd` | `scxctl switch --sched lavd --mode gaming` |
+| Code, AI, Study, Casual | `scx_bpfland` | `scxctl switch --sched bpfland --mode auto` |
+| Privacy, Custom | kernel default (EEVDF) | `scxctl stop` when leaving a scheduler profile |
+
+`apply` records the selected scheduler in `active.json` and calls `scxctl`
+through `scx_loader` D-Bus. The optional group `sched_ext` installs `scx-scheds`
+and `scx-tools`; select it with `--group sched_ext` (or `--group all`). If
+`scxctl` is not installed, the switch fails, or the service is unavailable, the
+engine prints a warning, keeps the profile runtime settings, and leaves or
+returns to the kernel default EEVDF scheduler; an explicit switch failure
+attempts `scxctl stop`. `mulios-profile reset` stops an active sched_ext
+scheduler. Scheduler switching never compiles a kernel module and does not
+change kernel configuration.
+
+Gaming installs `/usr/share/gamemode/gamemode.ini` with `[custom]` `start` and
+`end` hooks that call `/usr/lib/mulios/gamemode-hook start|end` with
+`script_timeout=10`. There is no process watcher. The hook runs as the gaming
+user, calls `mulios-profile gamemode-hook`, and uses `scxctl` best-effort: the
+start hook requests the gaming scheduler (`scx_lavd`), and the end hook restores
+the active profile scheduler. `scxctl` may require polkit authorization; if it
+fails, the hook exits successfully and the kernel scheduler is unchanged. Users
+can override the packaged file in `/etc/gamemode.ini` or
+`~/.config/gamemode.ini`, which the `gamemode` package merges.
+
+**Status: UNTESTED on target hardware.** Unit tests use a fake `scxctl` and cover
+commands, persistence, fallback warnings, reset, hook actions, config contents,
+and hook script wrapping. No boot or real GameMode session has been run yet with
+sched_ext schedulers.
 
 ### State, baseline, and recovery
 
 State is stored under `/etc/mulios-profile/`:
 
 - `active.json`: active profile, applied keys, persistent baseline restorations,
-  and kernel release.
+  selected scheduler, and kernel release.
 - `baseline.json`: runtime values captured before the first apply, with
   provenance (`source`, `sources`, `kernel_release`, `captured_at`).
 - `custom.json`: validated custom profile values.

@@ -3,6 +3,8 @@ import copy
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,6 +52,7 @@ class ProfileTestBase(unittest.TestCase):
             systemctl_bin=str(self.root / "bin/systemctl"),
             pacman_bin=str(self.root / "bin/pacman"),
             dmesg_bin=str(self.root / "bin/dmesg"),
+            scxctl_bin=str(self.root / "bin/scxctl"),
         )
 
     def write_file(self, relative, content):
@@ -549,6 +552,7 @@ class ExportImportTests(ProfileTestBase):
                 systemctl_bin=str(root2 / "bin/systemctl"),
                 pacman_bin=str(root2 / "bin/pacman"),
                 dmesg_bin=str(root2 / "bin/dmesg"),
+                scxctl_bin=str(root2 / "bin/scxctl"),
             )
             for key, value in SYSCTL_DEFAULTS.items():
                 path = root2 / "proc/sys" / key.replace(".", "/")
@@ -794,7 +798,12 @@ class ManifestSchemaTests(ProfileTestBase):
         casual = self.engine._manifest("casual")
         self.assertEqual(
             casual,
-            {"packages": [], "aur_packages": [], "services": [], "optional_groups": {}},
+            {
+                "packages": [],
+                "aur_packages": [],
+                "services": [],
+                "optional_groups": {"sched_ext": ["scx-scheds", "scx-tools"]},
+            },
         )
         custom = self.engine._manifest("custom")
         self.assertEqual(custom["packages"], [])
@@ -820,6 +829,7 @@ class PackageServiceTests(ProfileTestBase):
             systemctl_bin=str(systemctl),
             pacman_bin=str(pacman),
             dmesg_bin=str(self.root / "bin/dmesg"),
+            scxctl_bin=str(self.root / "bin/scxctl"),
         )
 
     def test_apply_installs_repo_packages_and_never_removes_packages(self):
@@ -1048,6 +1058,336 @@ class PreviewStatusTests(ProfileTestBase):
         code, out, _ = self.run_cli_engine(["status"])
         self.assertEqual(code, 0)
         self.assertIn("Active profile: gaming", out)
+
+
+class SchedulerTests(ProfileTestBase):
+    def instrument(self, switch_exit=0, stop_exit=0):
+        self.scxctl_log = self.root / "scxctl.log"
+        self.pacman_log = self.root / "pacman.log"
+        self.systemctl_log = self.root / "systemctl.log"
+        scxctl = self.fake_bin(
+            "scxctl",
+            "printf '%s\\n' \"$*\" >> "
+            + str(self.scxctl_log)
+            + '\ncase "$1" in switch) exit '
+            + str(switch_exit)
+            + ";; stop) exit "
+            + str(stop_exit)
+            + ";; *) exit 0;; esac\n",
+        )
+        pacman = self.fake_bin(
+            "pacman",
+            "printf '%s\\n' \"$*\" >> " + str(self.pacman_log) + "\nexit 0\n",
+        )
+        systemctl = self.fake_bin(
+            "systemctl",
+            "printf '%s\\n' \"$*\" >> " + str(self.systemctl_log) + "\nexit 0\n",
+        )
+        return profile.Engine(
+            self.root,
+            kernel_release=KERNEL_RELEASE,
+            sysctl_bin=str(self.root / "bin/sysctl"),
+            systemctl_bin=str(systemctl),
+            pacman_bin=str(pacman),
+            dmesg_bin=str(self.root / "bin/dmesg"),
+            scxctl_bin=str(scxctl),
+        )
+
+    def scxctl_calls(self):
+        if not self.scxctl_log.exists():
+            return []
+        return self.scxctl_log.read_text(encoding="utf-8").splitlines()
+
+    def test_schema_declares_schedulers_per_profile(self):
+        expected = {
+            "gaming": "scx_lavd",
+            "code": "scx_bpfland",
+            "ai": "scx_bpfland",
+            "study": "scx_bpfland",
+            "privacy": None,
+            "casual": "scx_bpfland",
+            "custom": None,
+        }
+        self.assertEqual(
+            {name: self.engine.profile_scheduler(name) for name in expected},
+            expected,
+        )
+        self.assertEqual(profile.SCHEMA["gamemode"]["start_scheduler"], "scx_lavd")
+        self.assertEqual(
+            self.engine.scheduler_command("scx_lavd"),
+            ["switch", "--sched", "lavd", "--mode", "gaming"],
+        )
+        self.assertEqual(
+            self.engine.scheduler_command("scx_bpfland"),
+            ["switch", "--sched", "bpfland", "--mode", "auto"],
+        )
+        self.assertEqual(self.engine.scheduler_command(None), ["stop"])
+
+    def test_schema_rejects_unknown_or_custom_scheduler(self):
+        schema = copy.deepcopy(profile.SCHEMA)
+        schema["profiles"]["gaming"]["scheduler"] = "scx_unknown"
+        with self.assertRaisesRegex(profile.ProfileError, "unknown scheduler"):
+            profile._validate_schema_document(schema)
+        schema = copy.deepcopy(profile.SCHEMA)
+        schema["profiles"]["custom"]["scheduler"] = "scx_bpfland"
+        with self.assertRaisesRegex(profile.ProfileError, "custom profile must not"):
+            profile._validate_schema_document(schema)
+        schema = copy.deepcopy(profile.SCHEMA)
+        schema["gamemode"]["start_scheduler"] = "scx_missing"
+        with self.assertRaisesRegex(profile.ProfileError, "gamemode start_scheduler"):
+            profile._validate_schema_document(schema)
+
+    def test_apply_switches_scheduler_and_switching_to_none_stops(self):
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("gaming")
+        self.assertEqual(engine.load_active()["scheduler"], "scx_lavd")
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("casual")
+        self.assertEqual(engine.load_active()["scheduler"], "scx_bpfland")
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("privacy")
+        self.assertEqual(engine.load_active()["scheduler"], None)
+        self.assertEqual(
+            self.scxctl_calls(),
+            [
+                "switch --sched lavd --mode gaming",
+                "switch --sched bpfland --mode auto",
+                "stop",
+            ],
+        )
+
+    def test_applying_none_scheduler_profile_first_does_not_call_scxctl(self):
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("privacy")
+        self.assertEqual(self.scxctl_calls(), [])
+        self.assertIsNone(engine.load_active()["scheduler"])
+
+    def test_reset_stops_active_scheduler(self):
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("gaming")
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.reset()
+        self.assertEqual(
+            self.scxctl_calls(),
+            ["switch --sched lavd --mode gaming", "stop"],
+        )
+        self.assertIsNone(engine.load_active()["scheduler"])
+
+    def test_missing_scxctl_warns_and_keeps_profile(self):
+        engine = self.make_engine()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            engine.apply("gaming", no_packages=True, no_services=True)
+        self.assertIn("scxctl not found", err.getvalue())
+        self.assertIn("kernel default scheduler remains active", err.getvalue())
+        self.assertEqual(engine.load_active()["profile"], "gaming")
+        self.assertEqual(engine.load_active()["scheduler"], "scx_lavd")
+        self.assertEqual(engine.read_key("vm.swappiness"), "10")
+
+    def test_failed_switch_attempts_stop_fallback_and_keeps_profile(self):
+        engine = self.instrument(switch_exit=1, stop_exit=0)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            engine.apply("gaming", no_packages=True, no_services=True)
+        self.assertIn("Scheduler change did not complete", err.getvalue())
+        self.assertEqual(
+            self.scxctl_calls(),
+            ["switch --sched lavd --mode gaming", "stop"],
+        )
+        self.assertEqual(engine.load_active()["profile"], "gaming")
+
+    def test_no_scheduler_and_dry_run_skip_scxctl(self):
+        engine = self.instrument()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            engine.apply(
+                "gaming",
+                dry_run=True,
+                no_packages=True,
+                no_services=True,
+            )
+        self.assertEqual(self.scxctl_calls(), [])
+        self.assertIn(
+            "Scheduler: scx_lavd (scxctl switch --sched lavd --mode gaming",
+            out.getvalue(),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply(
+                "gaming",
+                no_packages=True,
+                no_services=True,
+                no_scheduler=True,
+            )
+        self.assertEqual(self.scxctl_calls(), [])
+        self.assertEqual(engine.load_active()["scheduler"], "scx_lavd")
+
+    def test_boot_apply_still_applies_scheduler_without_packages(self):
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("gaming", boot=True)
+        self.assertEqual(self.scxctl_calls(), ["switch --sched lavd --mode gaming"])
+        self.assertEqual(engine.load_active()["source"], "boot")
+
+    def test_preview_and_status_include_scheduler(self):
+        data = self.engine.preview("gaming")
+        self.assertEqual(data["scheduler"]["profile"], "scx_lavd")
+        self.assertEqual(
+            data["scheduler"]["command"],
+            ["scxctl", "switch", "--sched", "lavd", "--mode", "gaming"],
+        )
+        self.assertFalse(data["scheduler"]["scxctl_available"])
+        self.assertIn("Scheduler: scx_lavd", self.engine.preview_text(data))
+        self.assertFalse((self.root / "etc/mulios-profile").exists())
+        engine = self.instrument()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply("gaming", no_packages=True, no_services=True)
+        privacy = engine.preview("privacy")
+        self.assertEqual(privacy["scheduler"]["previous"], "scx_lavd")
+        self.assertEqual(privacy["scheduler"]["command"], ["scxctl", "stop"])
+        status = engine.status_data()
+        self.assertEqual(status["scheduler"]["active"], "scx_lavd")
+        self.assertTrue(status["scheduler"]["scxctl_available"])
+        self.assertIn("Scheduler: active scx_lavd", engine.status_text(status))
+        self.assertIn("Scheduler: scx_lavd", engine.doctor_text())
+
+
+class GamemodeTests(ProfileTestBase):
+    def make_scxctl_engine(self):
+        self.scxctl_log = self.root / "scxctl.log"
+        self.scxctl = self.fake_bin(
+            "scxctl",
+            "printf '%s\\n' \"$*\" >> " + str(self.scxctl_log) + "\nexit 0\n",
+        )
+        pacman = self.fake_bin("pacman", "exit 0\n")
+        systemctl = self.fake_bin("systemctl", "exit 0\n")
+        return profile.Engine(
+            self.root,
+            kernel_release=KERNEL_RELEASE,
+            sysctl_bin=str(self.root / "bin/sysctl"),
+            systemctl_bin=str(systemctl),
+            pacman_bin=str(pacman),
+            dmesg_bin=str(self.root / "bin/dmesg"),
+            scxctl_bin=str(self.scxctl),
+        )
+
+    def calls(self):
+        if not self.scxctl_log.exists():
+            return []
+        return self.scxctl_log.read_text(encoding="utf-8").splitlines()
+
+    def test_start_hook_switches_to_gaming_scheduler(self):
+        engine = self.make_scxctl_engine()
+        result = engine.gamemode_hook("start")
+        self.assertEqual(
+            result,
+            {"action": "start", "scheduler": "scx_lavd", "changed": True},
+        )
+        self.assertEqual(self.calls(), ["switch --sched lavd --mode gaming"])
+
+    def test_end_hook_restores_active_profile_scheduler(self):
+        engine = self.make_scxctl_engine()
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply(
+                "casual",
+                no_packages=True,
+                no_services=True,
+                no_scheduler=True,
+            )
+        result = engine.gamemode_hook("end")
+        self.assertEqual(result["scheduler"], "scx_bpfland")
+        self.assertEqual(self.calls(), ["switch --sched bpfland --mode auto"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            engine.apply(
+                "privacy",
+                no_packages=True,
+                no_services=True,
+                no_scheduler=True,
+            )
+        engine.gamemode_hook("end")
+        self.assertEqual(self.calls()[-1], "stop")
+
+    def test_hook_without_scxctl_is_quiet_and_succeeds_via_cli(self):
+        engine = self.make_engine()
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(profile, "Engine", return_value=engine),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = profile.main(["gamemode-hook", "start"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "")
+        self.assertFalse(engine.gamemode_hook("start")["changed"])
+
+    def test_hook_rejects_unknown_action(self):
+        with self.assertRaisesRegex(profile.ProfileError, "unknown gamemode"):
+            self.engine.gamemode_hook("bogus")
+
+    def test_gamemode_files_install_and_hook_wrapper(self):
+        repo = SPEC_PATH.parent
+        ini = (repo / "gamemode/gamemode.ini").read_text(encoding="utf-8")
+        self.assertIn("[custom]", ini)
+        self.assertIn("start=/usr/lib/mulios/gamemode-hook start", ini)
+        self.assertIn("end=/usr/lib/mulios/gamemode-hook end", ini)
+        self.assertIn("script_timeout=10", ini)
+        hook = repo / "gamemode/mulios-gamemode-hook"
+        self.assertTrue(os.access(hook, os.X_OK))
+        pkgbuild = (repo / "PKGBUILD").read_text(encoding="utf-8")
+        self.assertIn('"$pkgdir/usr/share/gamemode/gamemode.ini"', pkgbuild)
+        self.assertIn('"$pkgdir/usr/lib/mulios/gamemode-hook"', pkgbuild)
+        self.assertIn('"$builder/gamemode/mulios-gamemode-hook"', pkgbuild)
+        log = self.root / "hook.log"
+        fake_profile = self.fake_bin(
+            "fake-mulios-profile",
+            "printf '%s\\n' \"$*\" >> " + str(log) + "\nexit 7\n",
+        )
+        env = dict(os.environ, MULIOS_PROFILE_BIN=str(fake_profile))
+        result = subprocess.run(
+            [str(hook), "start"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(
+            log.read_text(encoding="utf-8").splitlines(), ["gamemode-hook start"]
+        )
+        result = subprocess.run(
+            [str(hook), "unexpected"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(
+            log.read_text(encoding="utf-8").splitlines()[-1], "gamemode-hook end"
+        )
+        missing = subprocess.run(
+            [str(hook), "end"],
+            env=dict(os.environ, MULIOS_PROFILE_BIN=str(self.root / "nope")),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(missing.returncode, 0)
+        self.assertIn("/usr/share/gamemode/gamemode.ini", ini)
+
+    def test_doctor_detects_mulios_gamemode_hooks(self):
+        repo = SPEC_PATH.parent
+        self.write_file(
+            "usr/share/gamemode/gamemode.ini",
+            (repo / "gamemode/gamemode.ini").read_text(encoding="utf-8"),
+        )
+        self.assertIn("MuliOS start/end hooks", self.engine.doctor_text())
 
 
 if __name__ == "__main__":

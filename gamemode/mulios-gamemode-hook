@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Best-effort GameMode hook for MuliOS sched_ext scheduler switching.
+# gamemode runs hooks as the gaming user; never require sudo here. scxctl may
+# fail without polkit authorization, in which case the kernel default
+# scheduler remains active and the hook still exits successfully.
+action="${1:-end}"
+case "$action" in
+start|end) ;;
+*) action="end" ;;
+esac
+"${MULIOS_PROFILE_BIN:-/usr/bin/mulios-profile}" gamemode-hook "$action" >/dev/null 2>&1 || true
