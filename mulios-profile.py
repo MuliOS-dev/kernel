@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import glob
 import gzip
+import hashlib
 import json
 import os
 import platform
@@ -147,6 +149,9 @@ def _validate_schema_document(schema: dict) -> dict:
         kind = spec.get("kind")
         if kind not in ("sysctl", "sysfs"):
             raise ProfileError(f"{key} has unsupported kind {kind!r}")
+        owner = spec.get("owner")
+        if not isinstance(owner, str) or not owner.strip():
+            raise ProfileError(f"{key} has no explicit policy owner")
         if spec.get("type") == "int":
             if not isinstance(spec.get("min"), int) or not isinstance(
                 spec.get("max"), int
@@ -175,6 +180,41 @@ def _validate_schema_document(schema: dict) -> dict:
             raise ProfileError(f"invalid profile {name}")
         if not str(profile.get("description", "")).strip():
             raise ProfileError(f"profile {name} has no description")
+        objective = profile.get("objective")
+        if not isinstance(objective, str) or not objective.strip():
+            raise ProfileError(f"profile {name} has no objective")
+        for field in ("priorities", "constraints"):
+            values = profile.get(field)
+            if (
+                not isinstance(values, list)
+                or not values
+                or any(not isinstance(item, str) or not item.strip() for item in values)
+            ):
+                raise ProfileError(
+                    f"profile {name} {field} must be a non-empty list of strings"
+                )
+        outcomes = profile.get("expected_outcomes")
+        if not isinstance(outcomes, list):
+            raise ProfileError(f"profile {name} expected_outcomes must be a list")
+        if name != "custom" and not outcomes:
+            raise ProfileError(f"profile {name} has no expected outcomes")
+        for outcome in outcomes:
+            if not isinstance(outcome, dict) or not all(
+                isinstance(outcome.get(field), str) and outcome.get(field).strip()
+                for field in ("metric", "direction")
+            ):
+                raise ProfileError(f"profile {name} has an invalid expected outcome")
+            if outcome["direction"] not in ("lower", "higher", "maintain"):
+                raise ProfileError(
+                    f"profile {name} has an invalid expected outcome direction"
+                )
+            if outcome.get("status", "unverified") not in (
+                "unverified",
+                "verified",
+            ):
+                raise ProfileError(
+                    f"profile {name} has an invalid expected outcome status"
+                )
         if not isinstance(profile.get("settings"), dict):
             raise ProfileError(f"profile {name} has no settings object")
         if name != "custom":
@@ -312,6 +352,7 @@ class Engine:
         self.active_file = self.profile_dir / "active.json"
         self.baseline_file = self.profile_dir / "baseline.json"
         self.custom_file = self.profile_dir / "custom.json"
+        self.transaction_file = self.profile_dir / "transaction.json"
         self.sysctl_file = self.root / "etc/sysctl.d/90-mulios-profile.conf"
 
     # -- generic files -----------------------------------------------------
@@ -508,7 +549,9 @@ class Engine:
             paths.append(base.with_name(base.name + ".v0.bak"))
         return paths
 
-    def _restore_files(self, snapshot: dict[Path, bytes | None]) -> None:
+    def _restore_files(
+        self, snapshot: dict[Path, bytes | None], strict: bool = False
+    ) -> None:
         for path, data in snapshot.items():
             temporary = path.with_name(path.name + ".rollback")
             try:
@@ -526,8 +569,9 @@ class Engine:
                     temporary.write_bytes(data)
                     os.chmod(temporary, 0o644)
                     temporary.replace(path)
-            except OSError:
-                pass
+            except OSError as exc:
+                if strict:
+                    raise ProfileError(f"cannot restore {path}: {exc}") from exc
 
     def _snapshot_runtime(self, keys) -> dict[str, dict[str, str | None]]:
         snapshot: dict[str, dict[str, str | None]] = {}
@@ -549,7 +593,9 @@ class Engine:
         return snapshot
 
     def _restore_runtime_snapshot(
-        self, snapshot: dict[str, dict[str, str | None]]
+        self,
+        snapshot: dict[str, dict[str, str | None]],
+        strict: bool = False,
     ) -> None:
         for key, values in snapshot.items():
             if key not in self.keys:
@@ -564,11 +610,1055 @@ class Engine:
                     else:
                         path = self._sysfs_abs_path(relative)
                     path.write_text(str(value) + "\n", encoding="utf-8")
-                except (OSError, ProfileError):
-                    pass
+                except (OSError, ProfileError) as exc:
+                    if strict:
+                        raise ProfileError(
+                            f"cannot restore runtime state for {key}: {exc}"
+                        ) from exc
+
+    # -- transaction journal ----------------------------------------------
+    def _journal_allowed_paths(self) -> set[str]:
+        return {
+            "/" + path.relative_to(self.root).as_posix()
+            for path in self._state_snapshot_paths()
+        }
+
+    def _encode_snapshot_files(self, snapshot) -> list[dict]:
+        entries = []
+        for path, data in sorted(snapshot.items(), key=lambda item: str(item[0])):
+            entries.append(
+                {
+                    "path": "/" + path.relative_to(self.root).as_posix(),
+                    "content": (
+                        base64.b64encode(data).decode("ascii")
+                        if data is not None
+                        else None
+                    ),
+                }
+            )
+        return entries
+
+    def _decode_snapshot_files(self, raw) -> dict[Path, bytes | None]:
+        if not isinstance(raw, list):
+            raise ProfileError("transaction journal files must be a list")
+        allowed = self._journal_allowed_paths()
+        snapshot: dict[Path, bytes | None] = {}
+        for entry in raw:
+            if not isinstance(entry, dict):
+                raise ProfileError("invalid transaction journal file entry")
+            relative = entry.get("path")
+            if not isinstance(relative, str) or relative not in allowed:
+                raise ProfileError(
+                    f"transaction journal contains unsafe path: {relative!r}"
+                )
+            content = entry.get("content")
+            if content is None:
+                data = None
+            elif isinstance(content, str):
+                try:
+                    data = base64.b64decode(content.encode("ascii"), validate=True)
+                except (ValueError, UnicodeEncodeError) as exc:
+                    raise ProfileError(
+                        "transaction journal contains invalid file data"
+                    ) from exc
+            else:
+                raise ProfileError("invalid transaction journal file content")
+            snapshot[self.root / relative.lstrip("/")] = data
+        return snapshot
+
+    def _encode_runtime_snapshot(self, snapshot) -> dict:
+        return {
+            key: {relative: value for relative, value in sorted(paths.items())}
+            for key, paths in sorted(snapshot.items())
+        }
+
+    def _decode_runtime_snapshot(self, raw) -> dict[str, dict[str, str | None]]:
+        if not isinstance(raw, dict):
+            raise ProfileError("transaction journal runtime must be an object")
+        snapshot: dict[str, dict[str, str | None]] = {}
+        for key, paths in raw.items():
+            if key not in self.keys or not isinstance(paths, dict):
+                raise ProfileError(
+                    f"transaction journal contains unsupported key: {key!r}"
+                )
+            spec = self.keys[key]
+            cleaned: dict[str, str | None] = {}
+            for relative, value in paths.items():
+                if value is not None and not isinstance(value, str):
+                    raise ProfileError(
+                        f"transaction journal has an invalid value for {key}"
+                    )
+                if spec["kind"] == "sysctl":
+                    expected = "/proc/sys/" + key.replace(".", "/")
+                    if relative != expected:
+                        raise ProfileError(
+                            f"transaction journal has an invalid sysctl path for {key}"
+                        )
+                else:
+                    relative = self._validate_sysfs_relative(key, relative)
+                cleaned[relative] = value
+            snapshot[key] = cleaned
+        return snapshot
+
+    def _load_journal(self) -> dict:
+        raw = self._read_json(self.transaction_file, None)
+        if raw is None:
+            raise ProfileError("transaction journal is missing")
+        if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+            raise ProfileError("unsupported transaction journal format")
+        if raw.get("operation") not in ("apply", "reset", "import"):
+            raise ProfileError("invalid transaction journal operation")
+        if not isinstance(raw.get("started_at"), str):
+            raise ProfileError("transaction journal has no timestamp")
+        previous_scheduler = raw.get("previous_scheduler")
+        schedulers = self.schema.get("schedulers", {})
+        if previous_scheduler is not None and previous_scheduler not in schedulers:
+            raise ProfileError("transaction journal has an unknown scheduler")
+        if not isinstance(raw.get("scheduler_attempted", False), bool):
+            raise ProfileError("transaction journal has invalid scheduler state")
+        post_hash = raw.get("post_active_sha256")
+        if post_hash is not None and (
+            not isinstance(post_hash, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", post_hash)
+        ):
+            raise ProfileError("transaction journal has an invalid checksum")
+        self._decode_snapshot_files(raw.get("files", []))
+        self._decode_runtime_snapshot(raw.get("runtime", {}))
+        return raw
+
+    def _start_journal(
+        self,
+        operation: str,
+        profile: str | None,
+        file_snapshot: dict[Path, bytes | None],
+        runtime_snapshot: dict[str, dict[str, str | None]] | None = None,
+        previous_scheduler: str | None = None,
+    ) -> None:
+        self.transaction_file.parent.mkdir(parents=True, exist_ok=True)
+        self.write_atomic(
+            self.transaction_file,
+            _json_text(
+                {
+                    "schema_version": 1,
+                    "operation": operation,
+                    "profile": profile,
+                    "started_at": _now(),
+                    "files": self._encode_snapshot_files(file_snapshot),
+                    "runtime": self._encode_runtime_snapshot(runtime_snapshot or {}),
+                    "previous_scheduler": previous_scheduler,
+                    "scheduler_attempted": False,
+                    "post_active_sha256": None,
+                }
+            ),
+        )
+
+    def _update_journal(self, **fields) -> None:
+        if not self.transaction_file.exists():
+            return
+        journal = self._load_journal()
+        journal.update(fields)
+        self.write_atomic(self.transaction_file, _json_text(journal))
+
+    def _clear_journal(self) -> None:
+        try:
+            self.transaction_file.unlink()
+        except FileNotFoundError:
+            pass
+
+    def recovery_status(self) -> dict:
+        if not self.transaction_file.exists():
+            return {"needed": False}
+        try:
+            journal = self._load_journal()
+        except ProfileError as exc:
+            return {"needed": True, "valid": False, "error": str(exc)}
+        return {
+            "needed": True,
+            "valid": True,
+            "operation": journal.get("operation"),
+            "profile": journal.get("profile"),
+            "started_at": journal.get("started_at"),
+        }
+
+    def recover_pending(self, dry_run: bool = False) -> dict:
+        if not self.transaction_file.exists():
+            return {"needed": False}
+        journal = self._load_journal()
+        if not dry_run and self.root == Path("/") and os.geteuid() != 0:
+            raise ProfileError(
+                "recovering an interrupted profile transaction requires root"
+            )
+        info = {
+            "needed": True,
+            "operation": journal.get("operation"),
+            "profile": journal.get("profile"),
+            "started_at": journal.get("started_at"),
+        }
+        post_hash = journal.get("post_active_sha256")
+        committed = False
+        if post_hash and self.active_file.is_file():
+            committed = (
+                hashlib.sha256(self.active_file.read_bytes()).hexdigest() == post_hash
+            )
+        if committed:
+            if dry_run:
+                return {**info, "action": "finalize"}
+            self._clear_journal()
+            return {**info, "action": "finalized"}
+        if dry_run:
+            return {**info, "action": "rollback"}
+        files = self._decode_snapshot_files(journal.get("files", []))
+        runtime = self._decode_runtime_snapshot(journal.get("runtime", {}))
+        self._restore_runtime_snapshot(runtime, strict=True)
+        self._restore_files(files, strict=True)
+        if journal.get("scheduler_attempted"):
+            previous_scheduler = journal.get("previous_scheduler")
+            if previous_scheduler is not None:
+                self._restore_previous_scheduler(previous_scheduler)
+            else:
+                self._run_scxctl(None, quiet=True)
+        self._clear_journal()
+        print("Recovered interrupted profile transaction", file=sys.stderr)
+        return {**info, "action": "rolled_back"}
+
+    def _verify_runtime(
+        self,
+        uniform: dict[str, str],
+        by_path: dict[str, dict[str, str]] | None = None,
+    ) -> dict:
+        by_path = by_path or {}
+        results: dict[str, dict] = {}
+        for key in sorted(set(uniform) | set(by_path)):
+            if key not in self.keys:
+                continue
+            spec = self.keys[key]
+            if spec["kind"] == "sysctl":
+                expected = uniform.get(key)
+                if expected is None and by_path.get(key):
+                    expected = next(iter(by_path[key].values()))
+                current = self._read_text(self.sysctl_runtime_path(key))
+                ok = expected is not None and current == expected
+                results[key] = {
+                    "expected": expected,
+                    "observed": current,
+                    "verified": ok,
+                }
+                if not ok:
+                    results[key]["reason"] = "read-back mismatch"
+                continue
+            expected_paths: dict[str, str] = {}
+            if key in uniform:
+                for relative in self._sysfs_glob(key):
+                    expected_paths[relative] = uniform[key]
+            if key in by_path:
+                for relative, value in by_path[key].items():
+                    expected_paths[relative] = str(value)
+            observed: dict[str, str | None] = {}
+            ok = bool(expected_paths)
+            for relative, expected in sorted(expected_paths.items()):
+                current = self.read_sysfs_value(relative)
+                observed[relative] = current
+                if current != expected:
+                    ok = False
+            results[key] = {
+                "expected": expected_paths,
+                "observed": observed,
+                "verified": ok,
+            }
+            if not ok:
+                results[key]["reason"] = (
+                    "read-back mismatch"
+                    if expected_paths
+                    else "no matching sysfs paths"
+                )
+        return results
+
+    # -- hardware and capability detection ---------------------------------
+    def _read_path(self, path: Path) -> str | None:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+
+    def _read_optional_relative(self, relative: str) -> str | None:
+        return self._read_path(self.root / relative.lstrip("/"))
+
+    def _root_glob(self, pattern: str) -> list[Path]:
+        result = []
+        for match in sorted(glob.glob(str(self.root / pattern.lstrip("/")))):
+            path = Path(match)
+            if path.exists() or path.is_symlink():
+                result.append(path)
+        return result
+
+    def _tool_available(self, name: str) -> bool:
+        if self.root == Path("/"):
+            return shutil.which(name) is not None
+        return any(
+            (self.root / relative).is_file()
+            for relative in (
+                f"usr/bin/{name}",
+                f"bin/{name}",
+                f"usr/local/bin/{name}",
+            )
+        )
+
+    def _pci_device_name(self, vendor_id: str, device_id: str) -> str | None:
+        text = self._read_optional_relative("/usr/share/hwdata/pci.ids")
+        if not text:
+            return None
+        vendor_key = vendor_id.lower().removeprefix("0x").zfill(4)
+        device_key = device_id.lower().removeprefix("0x").zfill(4)
+        current_vendor = None
+        for line in text.splitlines():
+            if not line or line.startswith("#"):
+                continue
+            if not line.startswith("\t"):
+                parts = line.split(None, 1)
+                current_vendor = parts[0].lower() if parts else None
+                continue
+            if current_vendor != vendor_key:
+                continue
+            parts = line.strip().split(None, 1)
+            if parts and parts[0].lower() == device_key and len(parts) > 1:
+                return parts[1].strip()
+        return None
+
+    def _detect_cpu(self) -> dict:
+        cpuinfo = self._read_optional_relative("/proc/cpuinfo") or ""
+        vendor = model = family = model_id = None
+        flags: set[str] = set()
+        for line in cpuinfo.splitlines():
+            if ":" not in line:
+                continue
+            name, value = [part.strip() for part in line.split(":", 1)]
+            if name == "vendor_id" and vendor is None:
+                vendor = value
+            elif name == "model name" and model is None:
+                model = value
+            elif name == "cpu family" and family is None:
+                family = value
+            elif name == "model" and model_id is None:
+                model_id = value
+            elif name == "flags":
+                flags.update(value.split())
+        cpu_dirs = [
+            path
+            for path in self._root_glob("/sys/devices/system/cpu/cpu[0-9]*")
+            if re.fullmatch(r"cpu\d+", path.name) and path.is_dir()
+        ]
+        logical = len(cpu_dirs)
+        online = 0
+        cores: set[tuple[str, str]] = set()
+        packages: set[str] = set()
+        sibling_sets: set[str] = set()
+        core_types: dict[str, int] = {}
+        for cpu_dir in cpu_dirs:
+            online_text = self._read_path(cpu_dir / "online")
+            if online_text in (None, "1"):
+                online += 1
+            core_id = self._read_path(cpu_dir / "topology/core_id")
+            package_id = self._read_path(cpu_dir / "topology/physical_package_id")
+            if core_id is not None and package_id is not None:
+                cores.add((package_id, core_id))
+            if package_id is not None:
+                packages.add(package_id)
+            siblings = self._read_path(cpu_dir / "topology/thread_siblings_list")
+            if siblings:
+                sibling_sets.add(siblings)
+            core_type = self._read_path(cpu_dir / "topology/core_type")
+            if core_type:
+                core_types[core_type] = core_types.get(core_type, 0) + 1
+        physical_cores = len(cores) if cores else None
+        smt = None
+        if physical_cores is not None:
+            smt = logical > physical_cores or any(
+                "," in value for value in sibling_sets
+            )
+        hybrid = (
+            len(core_types) > 1
+            or bool(self._root_glob("/sys/devices/system/cpu/cpu_core"))
+            or bool(self._root_glob("/sys/devices/system/cpu/cpu_atom"))
+        )
+        caches = []
+        if cpu_dirs:
+            cache_root = cpu_dirs[0] / "cache"
+            if cache_root.is_dir():
+                for cache_dir in sorted(cache_root.glob("index*")):
+                    if not cache_dir.is_dir():
+                        continue
+                    caches.append(
+                        {
+                            "level": self._read_path(cache_dir / "level"),
+                            "type": self._read_path(cache_dir / "type"),
+                            "size": self._read_path(cache_dir / "size"),
+                            "shared_cpu_list": self._read_path(
+                                cache_dir / "shared_cpu_list"
+                            ),
+                        }
+                    )
+        frequency_roots = []
+        if cpu_dirs:
+            frequency_roots.append(cpu_dirs[0] / "cpufreq")
+        frequency_roots.extend(
+            path
+            for path in self._root_glob("/sys/devices/system/cpu/cpufreq/policy*")
+            if path.is_dir()
+        )
+        driver = current_governor = scaling_min = scaling_max = None
+        governors: list[str] = []
+        epp_preferences: list[str] = []
+        if frequency_roots:
+            root_freq = frequency_roots[0]
+            driver = self._read_path(root_freq / "scaling_driver")
+            current_governor = self._read_path(root_freq / "scaling_governor")
+            scaling_min = self._read_path(root_freq / "scaling_min_freq")
+            scaling_max = self._read_path(root_freq / "scaling_max_freq")
+            governors_text = self._read_path(root_freq / "scaling_available_governors")
+            governors = governors_text.split() if governors_text else []
+            epp_text = self._read_path(
+                root_freq / "energy_performance_available_preferences"
+            )
+            epp_preferences = epp_text.split() if epp_text else []
+        boost_interfaces = []
+        for relative in (
+            "/sys/devices/system/cpu/cpufreq/boost",
+            "/sys/devices/system/cpu/intel_pstate/no_turbo",
+            "/sys/devices/system/cpu/amd_pstate/status",
+        ):
+            if (self.root / relative.lstrip("/")).exists():
+                boost_interfaces.append(
+                    {
+                        "path": relative,
+                        "value": self._read_optional_relative(relative),
+                    }
+                )
+        numa = []
+        for node in self._root_glob("/sys/devices/system/node/node[0-9]*"):
+            numa.append(
+                {
+                    "node": node.name,
+                    "cpulist": self._read_path(node / "cpulist"),
+                }
+            )
+        return {
+            "vendor": vendor,
+            "model": model,
+            "family": family,
+            "model_id": model_id,
+            "physical_cores": physical_cores,
+            "logical_processors": logical,
+            "online_processors": online,
+            "packages": len(packages) if packages else None,
+            "smt": smt,
+            "hybrid": hybrid,
+            "core_types": core_types,
+            "cache": caches,
+            "numa": numa,
+            "frequency": {
+                "driver": driver,
+                "current_governor": current_governor,
+                "governors": governors,
+                "epp_preferences": epp_preferences,
+                "scaling_min_freq": scaling_min,
+                "scaling_max_freq": scaling_max,
+                "boost_interfaces": boost_interfaces,
+            },
+            "instruction_set_extensions": sorted(flags),
+        }
+
+    def _gpu_entry(
+        self,
+        card_name: str | None,
+        base: Path,
+        bdf: str | None,
+        uevent: dict[str, str],
+        vendor_names: dict[str, str],
+        render_nodes: list[str],
+    ) -> dict:
+        vendor_raw = self._read_path(base / "vendor")
+        device_raw = self._read_path(base / "device")
+        pci_id = uevent.get("PCI_ID")
+        if pci_id and ":" in pci_id:
+            vendor_part, device_part = pci_id.split(":", 1)
+            vendor_raw = vendor_raw or "0x" + vendor_part
+            device_raw = device_raw or "0x" + device_part
+        vendor_key = vendor_raw.lower() if vendor_raw else None
+        if vendor_key and not vendor_key.startswith("0x"):
+            vendor_key = "0x" + vendor_key
+        vendor_name = vendor_names.get(vendor_key or "", vendor_key or "unknown")
+        vendor_slug = {
+            "0x1002": "amd",
+            "0x8086": "intel",
+            "0x10de": "nvidia",
+        }.get(vendor_key or "", "unknown")
+        driver = None
+        driver_link = base / "driver"
+        if driver_link.is_symlink():
+            try:
+                driver = driver_link.resolve().name
+            except OSError:
+                driver = None
+        if driver is None:
+            driver = uevent.get("DRIVER")
+        model = None
+        if vendor_key == "0x10de" and bdf:
+            info = (
+                self._read_optional_relative(
+                    f"/proc/driver/nvidia/gpus/{bdf}/information"
+                )
+                or ""
+            )
+            for line in info.splitlines():
+                if line.lower().startswith("model:"):
+                    model = line.split(":", 1)[1].strip()
+                    break
+        if model is None and vendor_key and device_raw:
+            model = self._pci_device_name(vendor_key, device_raw)
+        controls: dict[str, str] = {}
+        control_paths = {
+            "power_dpm_force_performance_level": "power_dpm_force_performance_level",
+            "power_dpm_state": "power_dpm_state",
+            "pp_power_profile_mode": "pp_power_profile_mode",
+            "gpu_busy_percent": "gpu_busy_percent",
+            "mem_busy_percent": "mem_busy_percent",
+            "gpu_clock": "gpu_clock",
+            "mem_clock": "mem_clock",
+            "gt_cur_freq_mhz": "gt_cur_freq_mhz",
+            "gt_max_freq_mhz": "gt_max_freq_mhz",
+            "gt_min_freq_mhz": "gt_min_freq_mhz",
+            "gt_boost_freq_mhz": "gt_boost_freq_mhz",
+            "gt0_rps_boost_freq_mhz": "gt/gt0/rps_boost_freq_mhz",
+            "gt0_rps_max_freq_mhz": "gt/gt0/rps_max_freq_mhz",
+            "gt0_rps_min_freq_mhz": "gt/gt0/rps_min_freq_mhz",
+        }
+        for control_name, relative in control_paths.items():
+            value = self._read_path(base / relative)
+            if value is not None:
+                controls[control_name] = value
+        runtime_power = self._read_path(base / "power/control")
+        if runtime_power is not None:
+            controls["runtime_power_control"] = runtime_power
+        utilization = None
+        if "gpu_busy_percent" in controls:
+            try:
+                utilization = int(float(controls["gpu_busy_percent"]))
+            except ValueError:
+                utilization = None
+        nvidia_nodes = [
+            "/dev/" + path.name for path in self._root_glob("/dev/nvidia[0-9]*")
+        ]
+        nvidia_driver_info = bool(
+            self._read_optional_relative("/proc/driver/nvidia/version")
+        )
+        return {
+            "card": card_name,
+            "pci_address": bdf,
+            "vendor": vendor_slug,
+            "vendor_name": vendor_name,
+            "device_id": device_raw,
+            "pci_id": (
+                f"{vendor_raw}:{device_raw}" if vendor_raw and device_raw else None
+            ),
+            "model": model,
+            "driver": driver,
+            "power_management_interfaces": sorted(controls),
+            "controls": controls,
+            "compute_capabilities": {
+                "render_nodes": render_nodes,
+                "nvidia_nodes": nvidia_nodes,
+                "nvidia_smi_available": self._tool_available("nvidia-smi"),
+                "rocm_smi_available": self._tool_available("rocm-smi"),
+                "nvidia_driver_info": nvidia_driver_info,
+            },
+            "runtime_utilization_percent": utilization,
+            "acceleration_available": bool(render_nodes)
+            or driver in ("amdgpu", "i915", "xe", "nouveau", "nvidia"),
+        }
+
+    def _detect_gpu(self) -> list[dict]:
+        vendor_names = {
+            "0x1002": "AMD",
+            "0x8086": "Intel",
+            "0x10de": "NVIDIA",
+            "0x1af4": "Virtio",
+            "0x1234": "QEMU",
+        }
+        render_nodes = [
+            "/" + path.relative_to(self.root).as_posix()
+            for path in self._root_glob("/dev/dri/renderD*")
+        ]
+        entries = []
+        seen: set[str] = set()
+        cards = [
+            path
+            for path in self._root_glob("/sys/class/drm/card[0-9]*")
+            if re.fullmatch(r"card\d+", path.name)
+        ]
+        for card in cards:
+            device = card / "device"
+            base = device if (device.exists() or device.is_symlink()) else card
+            uevent_text = self._read_path(base / "uevent") or ""
+            uevent = {}
+            for line in uevent_text.splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    uevent[key.strip()] = value.strip()
+            bdf = uevent.get("PCI_SLOT_NAME")
+            if bdf is None:
+                resolved = base.resolve()
+                if re.fullmatch(
+                    r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]",
+                    resolved.name,
+                ):
+                    bdf = resolved.name
+            seen.add(bdf or f"card:{card.name}")
+            entries.append(
+                self._gpu_entry(
+                    card.name, base, bdf, uevent, vendor_names, render_nodes
+                )
+            )
+        for device in self._root_glob("/sys/bus/pci/devices/*"):
+            if not device.is_dir() or device.name in seen:
+                continue
+            pci_class = (self._read_path(device / "class") or "").lower()
+            if not pci_class.startswith(("0x0300", "0x0302", "0x0380")):
+                continue
+            uevent_text = self._read_path(device / "uevent") or ""
+            uevent = {}
+            for line in uevent_text.splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    uevent[key.strip()] = value.strip()
+            entries.append(
+                self._gpu_entry(
+                    None, device, device.name, uevent, vendor_names, render_nodes
+                )
+            )
+        return entries
+
+    def _detect_memory(self) -> dict:
+        meminfo_text = self._read_optional_relative("/proc/meminfo") or ""
+        meminfo: dict[str, int] = {}
+        for line in meminfo_text.splitlines():
+            if ":" not in line:
+                continue
+            name, rest = line.split(":", 1)
+            parts = rest.split()
+            if not parts:
+                continue
+            try:
+                meminfo[name.strip()] = int(parts[0])
+            except ValueError:
+                continue
+
+        def to_mib(name: str) -> float | None:
+            return round(meminfo[name] / 1024.0, 1) if name in meminfo else None
+
+        psi: dict[str, dict[str, dict[str, float]]] = {}
+        for resource in ("cpu", "memory", "io"):
+            text = self._read_optional_relative(f"/proc/pressure/{resource}")
+            if not text:
+                continue
+            entry: dict[str, dict[str, float]] = {}
+            for line in text.splitlines():
+                tokens = line.split()
+                if len(tokens) < 2:
+                    continue
+                values: dict[str, float] = {}
+                for token in tokens[1:]:
+                    if "=" not in token:
+                        continue
+                    key, raw = token.split("=", 1)
+                    try:
+                        values[key] = float(raw)
+                    except ValueError:
+                        continue
+                entry[tokens[0]] = values
+            psi[resource] = entry
+        zswap = self._read_optional_relative("/sys/module/zswap/parameters/enabled")
+        zram_devices = [
+            path.name for path in self._root_glob("/sys/block/zram*") if path.is_dir()
+        ]
+        numa_nodes = len(self._root_glob("/sys/devices/system/node/node[0-9]*"))
+        return {
+            "total_mib": to_mib("MemTotal"),
+            "available_mib": to_mib("MemAvailable"),
+            "swap_total_mib": to_mib("SwapTotal"),
+            "swap_free_mib": to_mib("SwapFree"),
+            "psi": psi,
+            "psi_available": bool(psi),
+            "zswap_enabled": zswap,
+            "zram_devices": zram_devices,
+            "numa_nodes": numa_nodes,
+        }
+
+    def _detect_storage(self) -> list[dict]:
+        devices = []
+        for block in self._root_glob("/sys/block/*"):
+            if not block.is_dir():
+                continue
+            name = block.name
+            if name.startswith(("ram", "loop", "zram", "dm-", "md")):
+                continue
+            queue = block / "queue"
+            rotational = self._read_path(queue / "rotational")
+            scheduler_text = self._read_path(queue / "scheduler") or ""
+            schedulers = [part.strip("[]") for part in scheduler_text.split()]
+            match = re.search(r"\[([^\]]+)\]", scheduler_text)
+            current_scheduler = match.group(1) if match else None
+            subsystem = None
+            subsystem_link = block / "device/subsystem"
+            if subsystem_link.is_symlink():
+                try:
+                    subsystem = subsystem_link.resolve().name
+                except OSError:
+                    subsystem = None
+            uevent = self._read_path(block / "device/uevent") or ""
+            driver = None
+            for line in uevent.splitlines():
+                if line.startswith("DRIVER="):
+                    driver = line.split("=", 1)[1]
+                    break
+            if name.startswith("nvme"):
+                device_type = "nvme"
+            elif name.startswith("mmc"):
+                device_type = "mmc"
+            elif name.startswith(("vd", "xvd")):
+                device_type = "virtual"
+            elif rotational == "1":
+                device_type = "rotational"
+            elif rotational == "0":
+                device_type = "non-rotational"
+            else:
+                device_type = "unknown"
+            devices.append(
+                {
+                    "name": name,
+                    "type": device_type,
+                    "rotational": (
+                        rotational == "1" if rotational in ("0", "1") else None
+                    ),
+                    "model": self._read_path(block / "device/model"),
+                    "driver": driver,
+                    "subsystem": subsystem,
+                    "scheduler": {
+                        "current": current_scheduler,
+                        "available": schedulers,
+                    },
+                    "queue": {
+                        "nr_requests": self._read_path(queue / "nr_requests"),
+                        "logical_block_size": self._read_path(
+                            queue / "logical_block_size"
+                        ),
+                    },
+                }
+            )
+        return devices
+
+    def _detect_kernel(self) -> dict:
+        config_path, config = self.read_kernel_config()
+        symbols = (
+            "CONFIG_SCHED_CLASS_EXT",
+            "CONFIG_DEBUG_INFO_BTF",
+            "CONFIG_PSI",
+            "CONFIG_CGROUPS",
+            "CONFIG_BPF_SYSCALL",
+            "CONFIG_BPF_JIT",
+            "CONFIG_CPU_FREQ",
+            "CONFIG_X86_AMD_PSTATE",
+            "CONFIG_X86_INTEL_PSTATE",
+            "CONFIG_ZSWAP",
+            "CONFIG_ZRAM",
+            "CONFIG_IOSCHED_BFQ",
+            "CONFIG_MQ_IOSCHED_KYBER",
+            "CONFIG_PREEMPT_DYNAMIC",
+            "CONFIG_SECURITY",
+            "CONFIG_SECURITY_MSHIELD",
+            "CONFIG_SECURITY_SELINUX",
+            "CONFIG_SECURITY_APPARMOR",
+            "CONFIG_PROC_KCORE",
+            "CONFIG_LOCALVERSION_AUTO",
+        )
+        features = {}
+        for symbol in symbols:
+            if not config:
+                features[symbol] = "unknown"
+                continue
+            value = config.get(symbol)
+            if value == "y":
+                features[symbol] = "enabled"
+            elif value == "m":
+                features[symbol] = "module"
+            else:
+                features[symbol] = "disabled"
+        cgroup_controllers = (
+            self._read_optional_relative("/sys/fs/cgroup/cgroup.controllers") or ""
+        ).split()
+        lsm_text = self._read_optional_relative("/sys/kernel/security/lsm") or ""
+        return {
+            "release": self.kernel_release,
+            "target": self.schema.get("target_kernel"),
+            "config": {
+                "path": str(config_path) if config_path else None,
+                "available": bool(config),
+            },
+            "features": features,
+            "runtime": {
+                "psi": {
+                    resource: (self.root / "proc/pressure" / resource).is_file()
+                    for resource in ("cpu", "memory", "io")
+                },
+                "cgroup_controllers": cgroup_controllers,
+                "sched_ext_interface": (self.root / "sys/kernel/sched_ext").exists(),
+                "lsm": [item for item in lsm_text.split(",") if item],
+                "proc_kcore_present": (self.root / "proc/kcore").exists(),
+            },
+        }
+
+    def detect_hardware(self) -> dict:
+        return {
+            "schema_version": 1,
+            "generated_at": _now(),
+            "cpu": self._detect_cpu(),
+            "gpu": self._detect_gpu(),
+            "memory": self._detect_memory(),
+            "storage": self._detect_storage(),
+            "kernel": self._detect_kernel(),
+        }
+
+    def _power_daemon_owners(self) -> list[str]:
+        owners = []
+        wants = (
+            "multi-user.target.wants",
+            "graphical.target.wants",
+            "default.target.wants",
+        )
+        for service in (
+            "power-profiles-daemon.service",
+            "tuned.service",
+            "tlp.service",
+            "auto-cpufreq.service",
+        ):
+            found = False
+            for target in wants:
+                link = self.root / "etc/systemd/system" / target / service
+                if link.exists() or link.is_symlink():
+                    found = True
+                    break
+            if (self.root / "etc/systemd/system" / service).exists():
+                found = True
+            if found:
+                owners.append(service)
+        if (self.root / "etc/tuned").exists():
+            owners.append("tuned")
+        return owners
+
+    def _scheduler_capability(self) -> dict:
+        _, config = self.read_kernel_config()
+        kernel_state = "unknown"
+        kernel_reason = "kernel config is not available"
+        if config:
+            ext = config.get("CONFIG_SCHED_CLASS_EXT")
+            btf = config.get("CONFIG_DEBUG_INFO_BTF")
+            if ext in ("y", "m"):
+                if btf == "y":
+                    kernel_state = "enabled"
+                    kernel_reason = (
+                        "CONFIG_SCHED_CLASS_EXT=y with CONFIG_DEBUG_INFO_BTF=y"
+                    )
+                else:
+                    kernel_state = "disabled"
+                    kernel_reason = (
+                        "CONFIG_SCHED_CLASS_EXT requires CONFIG_DEBUG_INFO_BTF=y"
+                    )
+            else:
+                kernel_state = "disabled"
+                kernel_reason = "CONFIG_SCHED_CLASS_EXT is not enabled"
+        scxctl_available = Path(self.scxctl_bin).is_file()
+        runtime_interface = (self.root / "sys/kernel/sched_ext").exists()
+        active = self.load_active(write=False)
+        current = active.get("scheduler")
+        target = active.get(
+            "scheduler_target",
+            self.profile_scheduler(active.get("profile", PROFILE_NONE)),
+        )
+        attempted = bool(active.get("scheduler_attempted", False))
+        if kernel_state == "disabled":
+            state = "unsupported"
+        elif target is not None and current != target:
+            state = "failed" if attempted else "available_inactive"
+        elif current is not None:
+            state = "active"
+        else:
+            state = "available_inactive"
+        return {
+            "kernel": kernel_state,
+            "kernel_reason": kernel_reason,
+            "scxctl_available": scxctl_available,
+            "runtime_interface": runtime_interface,
+            "supported": kernel_state != "disabled",
+            "state": state,
+            "active": current,
+            "target": target,
+            "fallback": "kernel default (EEVDF)",
+        }
+
+    def capability_matrix(self) -> dict:
+        config_path, config = self.read_kernel_config()
+        del config_path
+        active = self.load_active(write=False)
+        active_profile = active.get("profile", PROFILE_NONE)
+        applied = active.get("applied", {})
+        restore = active.get("restore", {})
+        profile_settings = (
+            self.profiles.get(active_profile, {}).get("settings", {})
+            if active_profile in self.profiles
+            else {}
+        )
+        custom_settings = (
+            self.load_custom(write=False).get("values", {})
+            if active_profile == "custom"
+            else {}
+        )
+        conflicts = self._conflicting_sysctl_files()
+        conflict_for_key = {
+            key: path for path, keys in conflicts.items() for key in keys
+        }
+        power_daemons = self._power_daemon_owners()
+        rows: dict[str, dict] = {}
+        for key, spec in sorted(self.keys.items()):
+            desired = (
+                applied.get(key)
+                or restore.get(key)
+                or profile_settings.get(key)
+                or custom_settings.get(key)
+            )
+            observed = self.read_key(key)
+            requirements = []
+            req_supported = True
+            for requirement in spec.get("requires", []):
+                kind = requirement.get("kind")
+                if kind == "kernel":
+                    symbol = requirement.get("symbol")
+                    if config:
+                        req_state = (
+                            "enabled"
+                            if config.get(symbol) in ("y", "m")
+                            else "disabled"
+                        )
+                        if req_state == "disabled":
+                            req_supported = False
+                    else:
+                        req_state = "unknown"
+                    requirements.append(
+                        {"kind": kind, "symbol": symbol, "state": req_state}
+                    )
+                elif kind == "kernel_any":
+                    symbols = requirement.get("symbols", [])
+                    if config:
+                        enabled = [
+                            symbol
+                            for symbol in symbols
+                            if config.get(symbol) in ("y", "m")
+                        ]
+                        req_state = "enabled" if enabled else "disabled"
+                        if not enabled:
+                            req_supported = False
+                    else:
+                        req_state = "unknown"
+                    requirements.append(
+                        {
+                            "kind": kind,
+                            "symbols": symbols,
+                            "state": req_state,
+                        }
+                    )
+            if spec["kind"] == "sysctl":
+                present = self.sysctl_runtime_path(key).is_file()
+                probe_ok, probe_reason = (
+                    (True, "") if present else (False, "sysctl path is not present")
+                )
+            else:
+                paths = self._sysfs_glob(key)
+                if not paths:
+                    probe_ok, probe_reason = False, "no matching sysfs path"
+                elif desired is not None:
+                    probe_ok, probe_reason = self._probe_key(key, desired)
+                else:
+                    probe_ok, probe_reason = True, ""
+            reason = ""
+            if not req_supported:
+                supported = "unsupported"
+                reason = "a required kernel capability is disabled"
+            elif not probe_ok:
+                supported = "unsupported"
+                reason = probe_reason
+            else:
+                supported = "supported"
+            if supported == "unsupported":
+                state = "unsupported"
+            elif key in applied:
+                state = "active" if observed == applied[key] else "failed"
+                if state == "failed":
+                    reason = "runtime value differs from the applied profile value"
+            elif key in restore:
+                state = "available_inactive" if observed == restore[key] else "failed"
+                if state == "failed":
+                    reason = "runtime value differs from the recorded baseline"
+            elif active_profile == PROFILE_NONE:
+                state = "available_inactive"
+            elif desired is not None and observed == desired:
+                state = "available_inactive"
+                reason = "active profile is not recorded as applied"
+            else:
+                state = "available_inactive"
+            owner = spec.get("owner", "mulios-profile")
+            effective_owner = owner
+            if key in conflict_for_key:
+                effective_owner = f"external-sysctl:{conflict_for_key[key]}"
+            elif key in ("cpu.epp", "pcie.aspm") and power_daemons:
+                effective_owner = power_daemons[0]
+            elif supported == "unsupported":
+                effective_owner = "none"
+            rows[key] = {
+                "key": key,
+                "kind": spec["kind"],
+                "owner": owner,
+                "effective_owner": effective_owner,
+                "supported": supported,
+                "state": state,
+                "reason": reason or None,
+                "requested": desired,
+                "observed": observed,
+                "verified": bool(key in applied and observed == applied[key]),
+                "reversible": True,
+                "safe_runtime": bool(spec.get("safe_runtime", False)),
+                "requirements": requirements,
+                "conflict": key in conflict_for_key,
+                "description": spec.get("description", ""),
+            }
+        return {
+            "schema_version": 1,
+            "generated_at": _now(),
+            "profile": active_profile,
+            "keys": rows,
+            "scheduler": self._scheduler_capability(),
+            "owners": {
+                "engine": "mulios-profile",
+                "external_sysctl_files": conflicts,
+                "power_management_daemons": power_daemons,
+            },
+        }
 
     def _probe_key(self, key: str, value: str) -> tuple[bool, str]:
         spec = self.keys[key]
+        _, config = self.read_kernel_config()
+        missing = self._missing_kernel_requirements(key, config)
+        if missing:
+            return False, "required kernel capabilities are disabled: " + ", ".join(
+                missing
+            )
         if spec["kind"] == "sysctl":
             path = self.sysctl_runtime_path(key)
             if not path.is_file():
@@ -648,6 +1738,9 @@ class Engine:
             "pending": False,
             "pending_actions": [],
             "source": source,
+            "verified": False,
+            "verification": None,
+            "scheduler_attempted": False,
         }
 
     def _legacy_mupdate_profile(self) -> str | None:
@@ -725,6 +1818,9 @@ class Engine:
         pending_actions = raw.get("pending_actions", [])
         if not isinstance(pending_actions, list):
             raise ProfileError("active state pending_actions must be a list")
+        verification = raw.get("verification")
+        if verification is not None and not isinstance(verification, dict):
+            raise ProfileError("active state verification must be an object")
         return {
             "schema_version": STATE_SCHEMA_VERSION,
             "profile": profile,
@@ -738,6 +1834,9 @@ class Engine:
             "pending_actions": pending_actions,
             "source": raw.get("source", "state"),
             "updated_at": raw.get("updated_at"),
+            "verified": bool(raw.get("verified", False)),
+            "verification": verification,
+            "scheduler_attempted": bool(raw.get("scheduler_attempted", False)),
         }
 
     def load_active(self, write: bool = False) -> dict:
@@ -1167,6 +2266,17 @@ class Engine:
         command = self.scheduler_command(scheduler)
         if command is None:
             return False
+        if scheduler is not None:
+            capability = self._scheduler_capability()
+            if capability["kernel"] == "disabled":
+                if not quiet:
+                    print(
+                        "Scheduler change skipped: "
+                        + capability["kernel_reason"]
+                        + "; kernel default scheduler remains active.",
+                        file=sys.stderr,
+                    )
+                return False
         scxctl = Path(self.scxctl_bin)
         if not scxctl.is_file():
             if not quiet:
@@ -1514,6 +2624,7 @@ class Engine:
             raise ProfileError(f"unknown profile: {profile}")
         if not dry_run and os.geteuid() != 0:
             raise ProfileError("applying a profile requires root")
+        recovery = self.recover_pending(dry_run=dry_run)
         self.resolve_groups(profile, groups)
         if dry_run:
             overrides = self._custom_or_profile_settings(profile, write=False)
@@ -1558,9 +2669,11 @@ class Engine:
                 "available": available,
                 "unavailable": unavailable,
                 "plan": plan,
+                "recovery": recovery,
             }
 
         file_snapshot = self._snapshot_files(self._state_snapshot_paths())
+        self._start_journal("apply", profile, file_snapshot)
         try:
             active = self.load_active(write=True)
             baseline = self.load_baseline(write=True)
@@ -1581,6 +2694,7 @@ class Engine:
             ) = self._build_plan(profile, active, baseline, overrides)
         except Exception as exc:
             self._restore_files(file_snapshot)
+            self._clear_journal()
             if isinstance(exc, ProfileError):
                 raise
             raise ProfileError(f"cannot prepare profile {profile}: {exc}") from exc
@@ -1613,6 +2727,10 @@ class Engine:
             | set(active.get("restore", {}))
         )
         runtime_snapshot = self._snapshot_runtime(runtime_keys)
+        self._update_journal(
+            runtime=self._encode_runtime_snapshot(runtime_snapshot),
+            previous_scheduler=previous_scheduler,
+        )
         scheduler_attempted = False
         scheduler_changed = False
         scheduler_actual = previous_scheduler
@@ -1637,11 +2755,28 @@ class Engine:
                     [self.sysctl_bin, "-p", str(self.sysctl_file)],
                     check=True,
                 )
+            expected_runtime = {**restore_sysctl, **available_overrides}
+            verification = self._verify_runtime(expected_runtime, restore_sysfs)
+            failed = [
+                key for key, result in verification.items() if not result["verified"]
+            ]
+            if failed:
+                raise ProfileError(
+                    "read-back verification failed for: " + ", ".join(sorted(failed))
+                )
+            verification_summary = {
+                "all_verified": bool(verification)
+                and all(result["verified"] for result in verification.values()),
+                "keys": verification,
+                "verified_at": _now(),
+            }
             if not boot and not no_services:
                 pending_actions.extend(self._ensure_scx_loader(desired_scheduler))
             if no_scheduler:
                 scheduler_actual = previous_scheduler
             else:
+                if desired_scheduler is not None or previous_scheduler is not None:
+                    self._update_journal(scheduler_attempted=True)
                 scheduler_attempted = True
                 scheduler_changed, scheduler_actual = self._apply_scheduler(
                     desired_scheduler, previous_scheduler
@@ -1663,13 +2798,34 @@ class Engine:
                 "pending_actions": pending_actions,
                 "source": "boot" if boot else "apply",
                 "updated_at": _now(),
+                "verified": verification_summary["all_verified"],
+                "verification": verification_summary,
+                "scheduler_attempted": scheduler_attempted,
             }
-            self.write_atomic(self.active_file, _json_text(active_state))
+            active_text = _json_text(active_state)
+            self._update_journal(
+                post_active_sha256=hashlib.sha256(
+                    active_text.encode("utf-8")
+                ).hexdigest()
+            )
+            self.write_atomic(self.active_file, active_text)
+            self._clear_journal()
         except Exception as exc:
-            self._restore_runtime_snapshot(runtime_snapshot)
-            self._restore_files(file_snapshot)
-            if scheduler_attempted and scheduler_changed:
-                self._restore_previous_scheduler(previous_scheduler)
+            try:
+                self._restore_runtime_snapshot(runtime_snapshot, strict=True)
+                self._restore_files(file_snapshot, strict=True)
+                if scheduler_attempted and scheduler_changed:
+                    self._restore_previous_scheduler(previous_scheduler)
+            except (
+                ProfileError,
+                OSError,
+                subprocess.SubprocessError,
+            ) as rollback_error:
+                raise ProfileError(
+                    f"cannot roll back failed apply: {rollback_error}; "
+                    "run mulios-profile recover"
+                ) from exc
+            self._clear_journal()
             if isinstance(exc, ProfileError):
                 raise
             raise ProfileError(f"cannot apply profile {profile}: {exc}") from exc
@@ -1681,11 +2837,20 @@ class Engine:
             "plan": plan,
             "scheduler": scheduler_actual,
             "pending_actions": pending_actions,
+            "verification": verification_summary,
+            "recovery": recovery,
         }
 
-    def reset(self, dry_run: bool = False) -> dict:
+    def reset(
+        self,
+        dry_run: bool = False,
+        no_services: bool = False,
+        no_scheduler: bool = False,
+    ) -> dict:
         if not dry_run and os.geteuid() != 0:
             raise ProfileError("resetting a profile requires root")
+        if not dry_run:
+            self.recover_pending()
         if dry_run:
             baseline = self.load_baseline(write=False)
             active = self.load_active(write=False)
@@ -1701,9 +2866,13 @@ class Engine:
             print(f"Active profile: {previous_profile}")
             for key, value in sorted(restore_entries.items()):
                 print(f"restore {key} = {value}")
-            if previous_services:
+            if previous_services and not no_services:
                 print("Services to disable: " + " ".join(previous_services))
-            if previous_scheduler is not None:
+            if no_scheduler:
+                print(
+                    f"Scheduler: unchanged ({previous_scheduler or 'kernel default (EEVDF)'})"
+                )
+            elif previous_scheduler is not None:
                 print("Scheduler: kernel default (EEVDF) (scxctl stop)")
             else:
                 print("Scheduler: kernel default (EEVDF)")
@@ -1723,21 +2892,35 @@ class Engine:
             return {"restore": {}}
 
         file_snapshot = self._snapshot_files(self._state_snapshot_paths())
-        baseline = self.load_baseline(write=True)
-        active = self.load_active(write=True)
-        previous_profile = active.get("profile", PROFILE_NONE)
-        previous_scheduler = active.get("scheduler")
-        previous_services = (
-            self._manifest(previous_profile)["services"]
-            if previous_profile in self.profiles
-            else []
+        self._start_journal(
+            "reset", preview_active.get("profile", PROFILE_NONE), file_snapshot
         )
-        sysctl_entries, sysfs_entries, restore_entries = self._reset_plan(
-            active, baseline
-        )
-        runtime_snapshot = self._snapshot_runtime(
-            set(sysctl_entries) | set(sysfs_entries)
-        )
+        try:
+            baseline = self.load_baseline(write=True)
+            active = self.load_active(write=True)
+            previous_profile = active.get("profile", PROFILE_NONE)
+            previous_scheduler = active.get("scheduler")
+            previous_services = (
+                self._manifest(previous_profile)["services"]
+                if previous_profile in self.profiles
+                else []
+            )
+            sysctl_entries, sysfs_entries, restore_entries = self._reset_plan(
+                active, baseline
+            )
+            runtime_snapshot = self._snapshot_runtime(
+                set(sysctl_entries) | set(sysfs_entries)
+            )
+            self._update_journal(
+                runtime=self._encode_runtime_snapshot(runtime_snapshot),
+                previous_scheduler=previous_scheduler,
+            )
+        except Exception as exc:
+            self._restore_files(file_snapshot)
+            self._clear_journal()
+            if isinstance(exc, ProfileError):
+                raise
+            raise ProfileError(f"cannot reset profile: {exc}") from exc
         scheduler_attempted = False
         scheduler_changed = False
         scheduler_actual = previous_scheduler
@@ -1749,14 +2932,15 @@ class Engine:
                     self._write_sysfs_relative(key, relative, value)
             if self.sysctl_file.exists():
                 self.sysctl_file.unlink()
-            if previous_scheduler is not None:
+            if previous_scheduler is not None and not no_scheduler:
+                self._update_journal(scheduler_attempted=True)
                 scheduler_attempted = True
                 scheduler_changed, scheduler_actual = self._apply_scheduler(
                     None, previous_scheduler
                 )
-            pending_actions = (
-                self._apply_services([], previous_services) if previous_services else []
-            )
+            pending_actions = []
+            if previous_services and not no_services:
+                pending_actions = self._apply_services([], previous_services)
             active_state = self._empty_active("reset")
             active_state.update(
                 kernel_release=self.kernel_release,
@@ -1764,13 +2948,32 @@ class Engine:
                 scheduler_target=None,
                 pending_actions=pending_actions,
                 updated_at=_now(),
+                scheduler_attempted=scheduler_attempted,
             )
-            self.write_atomic(self.active_file, _json_text(active_state))
+            active_text = _json_text(active_state)
+            self._update_journal(
+                post_active_sha256=hashlib.sha256(
+                    active_text.encode("utf-8")
+                ).hexdigest()
+            )
+            self.write_atomic(self.active_file, active_text)
+            self._clear_journal()
         except Exception as exc:
-            self._restore_runtime_snapshot(runtime_snapshot)
-            self._restore_files(file_snapshot)
-            if scheduler_attempted and scheduler_changed:
-                self._restore_previous_scheduler(previous_scheduler)
+            try:
+                self._restore_runtime_snapshot(runtime_snapshot, strict=True)
+                self._restore_files(file_snapshot, strict=True)
+                if scheduler_attempted and scheduler_changed:
+                    self._restore_previous_scheduler(previous_scheduler)
+            except (
+                ProfileError,
+                OSError,
+                subprocess.SubprocessError,
+            ) as rollback_error:
+                raise ProfileError(
+                    f"cannot roll back failed reset: {rollback_error}; "
+                    "run mulios-profile recover"
+                ) from exc
+            self._clear_journal()
             if isinstance(exc, ProfileError):
                 raise
             raise ProfileError(f"cannot reset profile: {exc}") from exc
@@ -1931,6 +3134,13 @@ class Engine:
             "profile": profile,
             "name": PROFILE_NAMES.get(profile, profile),
             "description": self.profiles[profile]["description"],
+            "groups": list(selected_groups),
+            "objective": self.profiles[profile].get("objective"),
+            "priorities": list(self.profiles[profile].get("priorities", [])),
+            "constraints": list(self.profiles[profile].get("constraints", [])),
+            "expected_outcomes": list(
+                self.profiles[profile].get("expected_outcomes", [])
+            ),
             "settings": overrides,
             "changes": {"sysctl": sysctl_changes, "sysfs": sysfs_changes},
             "unavailable": unavailable,
@@ -1952,6 +3162,7 @@ class Engine:
                 "command": ["scxctl", *scheduler_cmd] if scheduler_cmd else None,
                 "scxctl_available": Path(self.scxctl_bin).is_file(),
                 "fallback": "kernel default (EEVDF)",
+                "capability": self._scheduler_capability(),
             },
             "cost": {
                 "repo_packages": len(repo_packages),
@@ -1975,8 +3186,21 @@ class Engine:
         lines = [
             f"Profile: {data['profile']} ({data['name']})",
             data["description"],
-            "Runtime changes:",
         ]
+        if data.get("objective"):
+            lines.append(f"Objective: {data['objective']}")
+        if data.get("priorities"):
+            lines.append("Priorities: " + ", ".join(data["priorities"]))
+        if data.get("constraints"):
+            lines.append("Constraints: " + "; ".join(data["constraints"]))
+        if data.get("expected_outcomes"):
+            lines.append("Expected outcomes (unverified):")
+            for outcome in data["expected_outcomes"]:
+                lines.append(
+                    f"  {outcome['metric']}: {outcome['direction']} "
+                    f"({outcome.get('status', 'unverified')})"
+                )
+        lines.append("Runtime changes:")
         changes = data["changes"]["sysctl"] + data["changes"]["sysfs"]
         if not changes:
             lines.append("  no runtime setting changes")
@@ -1990,13 +3214,28 @@ class Engine:
                 f"{change['proposed']}{suffix}{note}"
             )
         scheduler = data.get("scheduler", {})
+        scheduler_capability = scheduler.get("capability", {})
+        if scheduler_capability:
+            lines.append(
+                "Scheduler capability: "
+                f"{scheduler_capability.get('state', 'unknown')} "
+                f"(kernel: {scheduler_capability.get('kernel', 'unknown')}; "
+                f"{scheduler_capability.get('kernel_reason', '')})"
+            )
         if scheduler.get("profile"):
             command = " ".join(scheduler.get("command") or []) or "unavailable"
             lines.append(
                 f"Scheduler: {scheduler['profile']} ({command}; fallback: "
                 f"{scheduler.get('fallback', 'kernel default (EEVDF)')})"
             )
-            if not scheduler.get("scxctl_available", False):
+            capability = scheduler.get("capability", {})
+            if capability.get("kernel") == "disabled":
+                lines.append(
+                    "  note: sched_ext unavailable: "
+                    + str(capability.get("kernel_reason"))
+                    + "; kernel default EEVDF stays active"
+                )
+            elif not scheduler.get("scxctl_available", False):
                 lines.append(
                     "  note: scxctl not installed; install optional group sched_ext "
                     "(scx-scheds scx-tools) or keep the kernel default EEVDF"
@@ -2052,8 +3291,11 @@ class Engine:
             if target_scheduler is not None
             else None
         )
+        hardware = self.detect_hardware()
+        capabilities = self.capability_matrix()
         return {
             "schema_version": STATE_SCHEMA_VERSION,
+            "generated_at": _now(),
             "active_profile": active.get("profile", PROFILE_NONE),
             "active_source": active.get("source"),
             "pending": bool(active.get("pending", False)),
@@ -2072,6 +3314,7 @@ class Engine:
                     ["scxctl", *status_scheduler_cmd] if status_scheduler_cmd else None
                 ),
                 "scxctl_available": Path(self.scxctl_bin).is_file(),
+                "capability": capabilities["scheduler"],
             },
             "current": current,
             "baseline": baseline,
@@ -2089,6 +3332,110 @@ class Engine:
             "service": info["service"],
             "profiles": list(self.profiles),
             "custom_keys": info["custom_keys"],
+            "verification": self.verification_data(),
+            "recovery": info.get("recovery", {"needed": False}),
+            "hardware": hardware,
+            "capabilities": capabilities,
+        }
+
+    def hardware_text(self, data: dict) -> str:
+        cpu = data["cpu"]
+        memory = data["memory"]
+        kernel = data["kernel"]
+        lines = [
+            f"CPU: {cpu.get('vendor') or 'unknown'} {cpu.get('model') or ''}".rstrip(),
+            (
+                "  cores: "
+                f"{cpu.get('physical_cores')} physical / "
+                f"{cpu.get('logical_processors')} logical; "
+                f"SMT: {cpu.get('smt')}; hybrid: {cpu.get('hybrid')}"
+            ),
+            (
+                "  cpufreq driver: "
+                f"{cpu['frequency'].get('driver')}; "
+                f"governor: {cpu['frequency'].get('current_governor')}"
+            ),
+            (
+                f"Memory: {memory.get('total_mib')} MiB total, "
+                f"{memory.get('available_mib')} MiB available; "
+                f"PSI: {memory.get('psi_available')}"
+            ),
+            f"GPUs: {len(data['gpu'])}",
+        ]
+        for gpu in data["gpu"]:
+            lines.append(
+                f"  {gpu.get('vendor_name')} "
+                f"{gpu.get('model') or gpu.get('pci_id') or 'unknown'} "
+                f"driver={gpu.get('driver')} "
+                f"controls={len(gpu.get('power_management_interfaces', []))}"
+            )
+        lines.append(f"Storage: {len(data['storage'])} block devices")
+        for device in data["storage"]:
+            lines.append(
+                f"  {device['name']}: type={device['type']} "
+                f"scheduler={device['scheduler'].get('current')}"
+            )
+        lines.append(
+            f"Kernel: {kernel.get('release')} "
+            f"(schema target {kernel.get('target')}; config "
+            f"{'available' if kernel['config']['available'] else 'unavailable'})"
+        )
+        return "\n".join(lines)
+
+    def capabilities_text(self, data: dict) -> str:
+        lines = ["Policy capabilities:"]
+        for key, row in sorted(data["keys"].items()):
+            suffix = f" ({row['reason']})" if row.get("reason") else ""
+            lines.append(
+                f"  {key}: {row['state']} supported={row['supported']} "
+                f"owner={row['effective_owner']}{suffix}"
+            )
+        scheduler = data["scheduler"]
+        lines.append(
+            f"Scheduler: {scheduler['state']} kernel={scheduler['kernel']} "
+            f"scxctl={'available' if scheduler['scxctl_available'] else 'missing'} "
+            f"({scheduler['kernel_reason']})"
+        )
+        return "\n".join(lines)
+
+    def verification_data(self) -> dict:
+        active = self.load_active(write=False)
+        expected = dict(active.get("restore", {}))
+        expected.update(active.get("applied", {}))
+        recorded = active.get("verification")
+        if active.get("pending") and not expected:
+            return {
+                "overall": "pending",
+                "keys": {},
+                "recorded": recorded,
+                "drifting_keys": [],
+            }
+        if not expected:
+            return {
+                "overall": "no-profile",
+                "keys": {},
+                "recorded": recorded,
+                "drifting_keys": [],
+            }
+        live = self._verify_runtime(expected)
+        drifting = sorted(key for key, row in live.items() if not row["verified"])
+        sched_active = active.get("scheduler")
+        sched_target = active.get(
+            "scheduler_target",
+            self.profile_scheduler(active.get("profile", PROFILE_NONE)),
+        )
+        return {
+            "overall": "verified" if not drifting else "drifted",
+            "keys": live,
+            "drifting_keys": drifting,
+            "recorded": recorded,
+            "scheduler": {
+                "active": sched_active,
+                "target": sched_target,
+                "status": (
+                    "verified" if sched_active == sched_target else "unverified"
+                ),
+            },
         }
 
     def status_text(self, data: dict) -> str:
@@ -2123,6 +3470,19 @@ class Engine:
             f"{'available' if scheduler.get('scxctl_available') else 'not installed'})"
         )
         lines.append(f"Profile service: {data['service']}")
+        verification = data.get("verification", {})
+        if verification.get("drifting_keys"):
+            lines.append(
+                "Verification: drifted keys: "
+                + ", ".join(verification["drifting_keys"])
+            )
+        else:
+            lines.append("Verification: " + str(verification.get("overall", "unknown")))
+        if data.get("recovery", {}).get("needed"):
+            lines.append(
+                "Recovery: interrupted profile transaction pending "
+                "(run mulios-profile recover)"
+            )
         return "\n".join(lines)
 
     # -- custom ------------------------------------------------------------
@@ -2462,6 +3822,8 @@ class Engine:
                 state += (
                     " (kernel symbols missing: " + ", ".join(missing_requires) + ")"
                 )
+                if key not in unavailable:
+                    unavailable.append(key)
             key_rows.append((key, state, value_text))
         return {
             "kernel_release": self.kernel_release,
@@ -2477,6 +3839,7 @@ class Engine:
             "conflicts": self._conflicting_sysctl_files(),
             "service": self._profile_service_enabled(),
             "mshield": self.mshield_status(config),
+            "recovery": self.recovery_status(),
             "state_files": {
                 "active": "present" if self.active_file.is_file() else "missing",
                 "baseline": "present" if self.baseline_file.is_file() else "missing",
@@ -2519,6 +3882,19 @@ class Engine:
                 **info["state_files"]
             )
         )
+        recovery = info.get("recovery", {})
+        if recovery.get("needed"):
+            detail = recovery.get("error")
+            if detail:
+                lines.append(f"Recovery: invalid transaction journal ({detail})")
+            else:
+                lines.append(
+                    "Recovery: interrupted "
+                    f"{recovery.get('operation')} transaction pending "
+                    f"(started {recovery.get('started_at')})"
+                )
+        else:
+            lines.append("Recovery: no interrupted transaction")
         if info["config_path"]:
             lines.append(f"Kernel config: {info['config_path']}")
         else:
@@ -2671,6 +4047,7 @@ def main(argv: list[str] | None = None) -> int:
 
     describe = commands.add_parser("describe")
     describe.add_argument("profile", choices=PROFILES)
+    describe.add_argument("--json", action="store_true")
 
     apply_parser = commands.add_parser("apply")
     apply_parser.add_argument("profile", nargs="?", choices=PROFILES)
@@ -2688,6 +4065,15 @@ def main(argv: list[str] | None = None) -> int:
 
     status = commands.add_parser("status")
     status.add_argument("--json", action="store_true")
+
+    hardware = commands.add_parser("hardware")
+    hardware.add_argument("--json", action="store_true")
+
+    capabilities = commands.add_parser("capabilities")
+    capabilities.add_argument("--json", action="store_true")
+
+    recover = commands.add_parser("recover")
+    recover.add_argument("--json", action="store_true")
 
     custom = commands.add_parser("custom")
     custom.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
@@ -2725,7 +4111,25 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(settings, indent=2, sort_keys=True))
         elif args.command == "describe":
-            print(engine.profiles[args.profile]["description"])
+            preset = engine.profiles[args.profile]
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "profile": args.profile,
+                            "name": preset.get("name", args.profile),
+                            "description": preset["description"],
+                            "objective": preset.get("objective"),
+                            "priorities": preset.get("priorities", []),
+                            "constraints": preset.get("constraints", []),
+                            "expected_outcomes": preset.get("expected_outcomes", []),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+            else:
+                print(preset["description"])
         elif args.command == "apply":
             if args.boot and args.profile is not None:
                 profile = args.profile
@@ -2767,6 +4171,26 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(data, indent=2, sort_keys=True))
             else:
                 print(engine.status_text(data))
+        elif args.command == "hardware":
+            data = engine.detect_hardware()
+            if args.json:
+                print(json.dumps(data, indent=2, sort_keys=True))
+            else:
+                print(engine.hardware_text(data))
+        elif args.command == "capabilities":
+            data = engine.capability_matrix()
+            if args.json:
+                print(json.dumps(data, indent=2, sort_keys=True))
+            else:
+                print(engine.capabilities_text(data))
+        elif args.command == "recover":
+            result = engine.recover_pending()
+            if args.json:
+                print(json.dumps(result, indent=2, sort_keys=True))
+            elif result.get("needed"):
+                print(f"Recovered interrupted transaction: {result.get('action')}")
+            else:
+                print("No interrupted transaction")
         elif args.command == "custom":
             engine.set_custom(args.set, unset=args.unset)
         elif args.command == "reset":

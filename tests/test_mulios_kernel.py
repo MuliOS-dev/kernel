@@ -159,7 +159,7 @@ class UniversalKernelTests(unittest.TestCase):
             (root / "scripts/setlocalversion").write_text(
                 "# MuliOS release identity: old edition suffixes\n"
                 "if [ -f include/config/auto.conf ]; then\n"
-                "    echo 7.2.3-MGEN\n"
+                "    echo 7.3.10-MGEN\n"
                 "    exit 0\n"
                 "fi\n" + kernel.UPSTREAM_RELEASE_LINE + "\n",
                 encoding="utf-8",

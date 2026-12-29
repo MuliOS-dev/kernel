@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integrate MShield into a Linux 7.2.x tree and configure its LSM entry."""
+"""Integrate MShield into a Linux 7.2.x or 7.3.x tree and configure its LSM entry."""
 from __future__ import annotations
 
 import argparse
@@ -67,9 +67,9 @@ def install(
 ) -> tuple[int, int, int]:
     kernel_src, repo_root = kernel_src.resolve(), repo_root.resolve()
     version = kernel_version(kernel_src)
-    if version[:2] != (7, 2):
+    if version[:2] not in ((7, 2), (7, 3)):
         raise IntegrationError(
-            f"unsupported kernel {version}; this integration targets Linux 7.2.x"
+            f"unsupported kernel {version}; this integration targets Linux 7.2.x and 7.3.x"
         )
     if scope not in range(4) or read_scope not in range(4):
         raise IntegrationError("ptrace and read scopes must be 0, 1, 2, or 3")
