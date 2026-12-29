@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -15,7 +16,7 @@ spec = importlib.util.spec_from_file_location("mulios_profile", SPEC_PATH)
 profile = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(profile)
 
-KERNEL_RELEASE = "7.2.3-MULIOS"
+KERNEL_RELEASE = "7.3.10-MULIOS"
 
 SYSCTL_DEFAULTS = {
     "vm.swappiness": "60",
@@ -128,8 +129,8 @@ class SchemaTests(ProfileTestBase):
                     preset["description"], profile.PROFILE_DESCRIPTIONS[name]
                 )
 
-    def test_schema_targets_release_7_2_3_mulios(self):
-        self.assertEqual(profile.SCHEMA["target_kernel"], "7.2.3-MULIOS")
+    def test_schema_targets_release_7_3_10_mulios(self):
+        self.assertEqual(profile.SCHEMA["target_kernel"], "7.3.10-MULIOS")
         self.assertEqual(profile.SCHEMA["schema_version"], 1)
 
     def test_unknown_setting_is_rejected(self):
@@ -652,7 +653,7 @@ class DoctorTests(ProfileTestBase):
         self.assertIn("MuliOS profile doctor", text)
         self.assertIn(f"Kernel: {KERNEL_RELEASE}", text)
         self.assertIn("Active profile: gaming", text)
-        self.assertIn("Baseline: kernel 7.2.3-MULIOS", text)
+        self.assertIn("Baseline: kernel 7.3.10-MULIOS", text)
         self.assertIn(
             "vm.compaction_proactiveness: ok (kernel symbols missing: CONFIG_COMPACTION)",
             text,
@@ -1948,15 +1949,653 @@ class RegressionTests(ProfileTestBase):
             ),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(profile.ProfileError, "injected plan failure"),
         ):
-            with self.assertRaisesRegex(profile.ProfileError, "injected plan failure"):
-                self.engine.apply(
-                    "gaming", no_packages=True, no_services=True, no_scheduler=True
-                )
+            self.engine.apply(
+                "gaming", no_packages=True, no_services=True, no_scheduler=True
+            )
         self.assertEqual(
             self.read_file("etc/mulios-profile/active.json"), active_before
         )
         self.assertEqual(self.read_file(baseline_path), baseline_before)
+
+
+REQUIRED_KERNEL_SYMBOLS = (
+    "CONFIG_MMU",
+    "CONFIG_BLOCK",
+    "CONFIG_COMPACTION",
+    "CONFIG_NET_RX_BUSY_POLL",
+    "CONFIG_PRINTK",
+    "CONFIG_KALLSYMS",
+    "CONFIG_PERF_EVENTS",
+    "CONFIG_SECURITY_YAMA",
+    "CONFIG_X86_BUS_LOCK_DETECT",
+    "CONFIG_CPU_FREQ",
+    "CONFIG_X86_AMD_PSTATE",
+    "CONFIG_PCIEASPM",
+    "CONFIG_ZSWAP",
+    "CONFIG_SCHED_CLASS_EXT",
+    "CONFIG_DEBUG_INFO_BTF",
+)
+
+
+def kernel_config_text(overrides=None):
+    values = {symbol: "y" for symbol in REQUIRED_KERNEL_SYMBOLS}
+    values.update(overrides or {})
+    lines = []
+    for symbol, value in values.items():
+        if value == "n":
+            lines.append(f"# {symbol} is not set")
+        else:
+            lines.append(f"{symbol}={value}")
+    return "\n".join(lines) + "\n"
+
+
+class PolicyEngineV2Tests(ProfileTestBase):
+    apply_quietly = RegressionTests.apply_bookkeeping
+
+    def write_kernel_config(self, overrides=None):
+        self.write_file(
+            f"boot/config-{KERNEL_RELEASE}",
+            kernel_config_text(overrides),
+        )
+
+    def matrix(self):
+        return self.engine.capability_matrix()
+
+    def test_profile_metadata_and_owners_are_declarative(self):
+        for name, preset in profile.SCHEMA["profiles"].items():
+            self.assertTrue(preset["objective"].strip(), name)
+            self.assertTrue(preset["priorities"], name)
+            self.assertTrue(preset["constraints"], name)
+            if name == "custom":
+                self.assertEqual(preset["expected_outcomes"], [])
+            else:
+                self.assertTrue(preset["expected_outcomes"], name)
+                for outcome in preset["expected_outcomes"]:
+                    self.assertEqual(outcome["status"], "unverified")
+                    self.assertIn(outcome["direction"], ("higher", "lower", "maintain"))
+                    self.assertTrue(outcome["metric"])
+        for key, spec in profile.SCHEMA["keys"].items():
+            self.assertEqual(spec["owner"], "mulios-profile", key)
+
+    def test_hardware_detection_cpu_gpu_memory_storage_kernel(self):
+        self.write_file(
+            "proc/cpuinfo",
+            "processor\t: 0\n"
+            "vendor_id\t: AuthenticAMD\n"
+            "model name\t: Test Ryzen\n"
+            "cpu family\t: 25\n"
+            "model\t\t: 33\n"
+            "flags\t\t: fpu avx avx2 sha_ni\n\n",
+        )
+        for cpu, thread in (("cpu0", "0,1"), ("cpu1", "0,1")):
+            base = f"sys/devices/system/cpu/{cpu}/topology/"
+            self.write_file(base + "core_id", "0\n")
+            self.write_file(base + "physical_package_id", "0\n")
+            self.write_file(base + "thread_siblings_list", thread + "\n")
+            self.write_file(base + "core_type", "0\n")
+        self.write_file(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_driver",
+            "amd-pstate-epp\n",
+        )
+        self.write_file(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+            "powersave\n",
+        )
+        self.write_file(
+            "sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors",
+            "performance powersave\n",
+        )
+        self.write_file("sys/devices/system/cpu/cpufreq/boost", "1\n")
+        self.write_file("sys/devices/system/cpu/amd_pstate/status", "active\n")
+        self.write_file("sys/devices/system/cpu/cpu0/cache/index0/level", "1\n")
+        self.write_file("sys/devices/system/cpu/cpu0/cache/index0/type", "Data\n")
+        self.write_file("sys/devices/system/cpu/cpu0/cache/index0/size", "32K\n")
+        self.write_file(
+            "sys/devices/system/cpu/cpu0/cache/index0/shared_cpu_list", "0,1\n"
+        )
+        self.write_file("sys/devices/system/node/node0/cpulist", "0-1\n")
+
+        gpu = "sys/class/drm/card0/device/"
+        self.write_file(gpu + "vendor", "0x1002\n")
+        self.write_file(gpu + "device", "0x744c\n")
+        self.write_file(
+            gpu + "uevent",
+            "DRIVER=amdgpu\nPCI_ID=1002:744C\nPCI_SLOT_NAME=0000:03:00.0\n",
+        )
+        self.write_file(gpu + "gpu_busy_percent", "42\n")
+        self.write_file(gpu + "power_dpm_force_performance_level", "auto\n")
+        self.write_file(gpu + "power/control", "auto\n")
+        self.write_file("dev/dri/renderD128", "")
+        self.write_file(
+            "usr/share/hwdata/pci.ids",
+            "1002  Advanced Micro Devices, Inc.\n" "\t744c  Test Radeon\n",
+        )
+
+        self.write_file(
+            "proc/meminfo",
+            "MemTotal:       16384000 kB\n"
+            "MemAvailable:    8192000 kB\n"
+            "SwapTotal:       2097152 kB\n"
+            "SwapFree:        1048576 kB\n",
+        )
+        self.write_file(
+            "proc/pressure/memory",
+            "some avg10=0.50 avg60=0.20 avg300=0.10 total=123\n"
+            "full avg10=0.10 avg60=0.00 avg300=0.00 total=45\n",
+        )
+
+        nvme_queue = "sys/block/nvme0n1/queue/"
+        self.write_file(nvme_queue + "rotational", "0\n")
+        self.write_file(nvme_queue + "scheduler", "[none] mq-deadline kyber bfq\n")
+        self.write_file(nvme_queue + "nr_requests", "1023\n")
+        self.write_file(nvme_queue + "logical_block_size", "512\n")
+        self.write_file("sys/block/nvme0n1/device/model", "Test NVMe\n")
+        sda_queue = "sys/block/sda/queue/"
+        self.write_file(sda_queue + "rotational", "1\n")
+        self.write_file(sda_queue + "scheduler", "[bfq] mq-deadline\n")
+        self.write_file("sys/block/sda/device/model", "Test Disk\n")
+
+        self.write_kernel_config()
+        self.write_file(
+            "proc/pressure/cpu",
+            "some avg10=0.10 avg60=0.00 avg300=0.00 total=1\n",
+        )
+        self.write_file("sys/fs/cgroup/cgroup.controllers", "cpu io memory pids\n")
+        self.write_file("sys/kernel/security/lsm", "capability,yama,mshield\n")
+        (self.root / "sys/kernel/sched_ext").mkdir(parents=True, exist_ok=True)
+        self.write_file("proc/kcore", "")
+
+        hardware = self.engine.detect_hardware()
+        cpu = hardware["cpu"]
+        self.assertEqual(cpu["vendor"], "AuthenticAMD")
+        self.assertEqual(cpu["model"], "Test Ryzen")
+        self.assertEqual(cpu["physical_cores"], 1)
+        self.assertEqual(cpu["logical_processors"], 2)
+        self.assertTrue(cpu["smt"])
+        self.assertEqual(cpu["frequency"]["driver"], "amd-pstate-epp")
+        self.assertEqual(cpu["frequency"]["current_governor"], "powersave")
+        self.assertIn("performance", cpu["frequency"]["governors"])
+        self.assertIn("avx2", cpu["instruction_set_extensions"])
+        self.assertEqual(len(cpu["cache"]), 1)
+        self.assertEqual(cpu["numa"][0]["cpulist"], "0-1")
+
+        self.assertEqual(len(hardware["gpu"]), 1)
+        gpu_entry = hardware["gpu"][0]
+        self.assertEqual(gpu_entry["vendor"], "amd")
+        self.assertEqual(gpu_entry["driver"], "amdgpu")
+        self.assertEqual(gpu_entry["model"], "Test Radeon")
+        self.assertEqual(gpu_entry["runtime_utilization_percent"], 42)
+        self.assertIn("gpu_busy_percent", gpu_entry["controls"])
+        self.assertTrue(gpu_entry["acceleration_available"])
+
+        memory = hardware["memory"]
+        self.assertEqual(memory["total_mib"], 16000.0)
+        self.assertEqual(memory["available_mib"], 8000.0)
+        self.assertTrue(memory["psi_available"])
+        self.assertEqual(memory["zswap_enabled"], "Y")
+        self.assertEqual(memory["psi"]["memory"]["some"]["avg10"], 0.5)
+
+        storage = {item["name"]: item for item in hardware["storage"]}
+        self.assertEqual(storage["nvme0n1"]["type"], "nvme")
+        self.assertEqual(storage["nvme0n1"]["scheduler"]["current"], "none")
+        self.assertIn("bfq", storage["nvme0n1"]["scheduler"]["available"])
+        self.assertEqual(storage["sda"]["type"], "rotational")
+        self.assertEqual(storage["sda"]["scheduler"]["current"], "bfq")
+
+        kernel = hardware["kernel"]
+        self.assertEqual(kernel["release"], KERNEL_RELEASE)
+        self.assertTrue(kernel["config"]["available"])
+        self.assertEqual(kernel["features"]["CONFIG_SCHED_CLASS_EXT"], "enabled")
+        self.assertEqual(kernel["features"]["CONFIG_DEBUG_INFO_BTF"], "enabled")
+        self.assertTrue(kernel["runtime"]["psi"]["memory"])
+        self.assertIn("memory", kernel["runtime"]["cgroup_controllers"])
+        self.assertTrue(kernel["runtime"]["sched_ext_interface"])
+        self.assertIn("mshield", kernel["runtime"]["lsm"])
+        text = self.engine.hardware_text(hardware)
+        self.assertIn("Test Ryzen", text)
+        self.assertIn("nvme0n1", text)
+
+    def test_capability_matrix_tracks_active_verified_and_failed_states(self):
+        self.write_kernel_config()
+        self.assertFalse(self.matrix()["keys"]["vm.swappiness"]["verified"])
+        self.apply_quietly(
+            "gaming",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        matrix = self.matrix()
+        self.assertEqual(matrix["profile"], "gaming")
+        for key in ("vm.swappiness", "cpu.epp", "pcie.aspm"):
+            row = matrix["keys"][key]
+            self.assertEqual(row["supported"], "supported", key)
+            self.assertEqual(row["state"], "active", key)
+            self.assertTrue(row["verified"], key)
+            self.assertEqual(row["effective_owner"], "mulios-profile", key)
+        self.assertIn(
+            matrix["keys"]["zswap.enabled"]["state"],
+            ("available_inactive", "active"),
+        )
+        self.write_file("proc/sys/vm/swappiness", "60\n")
+        drifted = self.matrix()["keys"]["vm.swappiness"]
+        self.assertEqual(drifted["state"], "failed")
+        self.assertFalse(drifted["verified"])
+        self.assertIn("differs", drifted["reason"])
+        verification = self.engine.verification_data()
+        self.assertEqual(verification["overall"], "drifted")
+        self.assertIn("vm.swappiness", verification["drifting_keys"])
+        self.assertIn(
+            "Verification: drifted keys: vm.swappiness",
+            self.engine.status_text(self.engine.status_data()),
+        )
+
+    def test_capability_matrix_reports_external_conflicts_and_power_owners(self):
+        self.write_kernel_config()
+        self.write_file("usr/lib/sysctl.d/10-vendor.conf", "vm.swappiness=30\n")
+        self.write_file(
+            "etc/systemd/system/multi-user.target.wants/"
+            "power-profiles-daemon.service",
+            "",
+        )
+        matrix = self.matrix()
+        swappiness = matrix["keys"]["vm.swappiness"]
+        self.assertTrue(swappiness["conflict"])
+        self.assertEqual(
+            swappiness["effective_owner"],
+            "external-sysctl:/usr/lib/sysctl.d/10-vendor.conf",
+        )
+        self.assertEqual(
+            matrix["keys"]["cpu.epp"]["effective_owner"],
+            "power-profiles-daemon.service",
+        )
+        self.assertIn(
+            "power-profiles-daemon.service",
+            matrix["owners"]["power_management_daemons"],
+        )
+
+    def test_disabled_kernel_requirement_marks_key_unsupported_and_is_skipped(self):
+        self.write_kernel_config({"CONFIG_CPU_FREQ": "n"})
+        matrix = self.matrix()
+        epp = matrix["keys"]["cpu.epp"]
+        self.assertEqual(epp["supported"], "unsupported")
+        self.assertEqual(epp["state"], "unsupported")
+        self.assertEqual(epp["effective_owner"], "none")
+        self.assertIn("required kernel capability", epp["reason"])
+        self.assertEqual(epp["requirements"][0]["state"], "disabled")
+        self.apply_quietly(
+            "gaming",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        self.assertEqual(self.runtime_value("cpu.epp"), "default")
+        self.assertNotIn("cpu.epp", self.active()["applied"])
+        self.assertIn("cpu.epp", self.engine.status_data()["unavailable_keys"])
+
+    def test_missing_sysfs_interfaces_are_reported_unsupported(self):
+        self.write_kernel_config()
+        (self.root / "sys/module/pcie_aspm/parameters/policy").unlink()
+        (self.root / "sys/module/zswap/parameters/enabled").unlink()
+        matrix = self.matrix()
+        self.assertEqual(matrix["keys"]["pcie.aspm"]["state"], "unsupported")
+        self.assertIn("no matching sysfs", matrix["keys"]["pcie.aspm"]["reason"])
+        self.assertEqual(matrix["keys"]["zswap.enabled"]["state"], "unsupported")
+        self.apply_quietly(
+            "gaming",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        self.assertNotIn("pcie.aspm", self.active()["applied"])
+        self.assertNotIn("pcie.aspm", self.config_keys())
+
+    def test_scheduler_capability_disabled_by_config_skips_scxctl(self):
+        self.write_kernel_config({"CONFIG_SCHED_CLASS_EXT": "n"})
+        log = self.root / "scxctl.log"
+        self.fake_bin(
+            "scxctl",
+            "printf '%s\\n' \"$*\" >> " + str(log) + "\nexit 0\n",
+        )
+        capability = self.matrix()["scheduler"]
+        self.assertEqual(capability["kernel"], "disabled")
+        self.assertEqual(capability["state"], "unsupported")
+        self.assertFalse(capability["supported"])
+        err = io.StringIO()
+        out = io.StringIO()
+        with (
+            contextlib.redirect_stderr(err),
+            contextlib.redirect_stdout(out),
+        ):
+            self.engine.apply(
+                "gaming",
+                no_packages=True,
+                no_services=True,
+                no_scheduler=False,
+            )
+        self.assertIn("Scheduler change skipped", err.getvalue())
+        self.assertFalse(log.exists())
+        self.assertIsNone(self.active()["scheduler"])
+        self.assertEqual(self.active()["scheduler_target"], "scx_lavd")
+
+    def test_scheduler_capability_requires_btf(self):
+        self.write_kernel_config({"CONFIG_DEBUG_INFO_BTF": "n"})
+        capability = self.matrix()["scheduler"]
+        self.assertEqual(capability["kernel"], "disabled")
+        self.assertIn("DEBUG_INFO_BTF", capability["kernel_reason"])
+        self.assertEqual(capability["state"], "unsupported")
+
+    def test_scheduler_capability_available_inactive_and_failed(self):
+        self.write_kernel_config()
+        self.fake_bin("scxctl", "exit 0\n")
+        capability = self.matrix()["scheduler"]
+        self.assertEqual(capability["kernel"], "enabled")
+        self.assertTrue(capability["scxctl_available"])
+        self.assertEqual(capability["state"], "available_inactive")
+        self.assertFalse(self.engine.load_active(write=False)["scheduler_attempted"])
+        self.apply_quietly(
+            "gaming",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        self.assertEqual(self.matrix()["scheduler"]["state"], "available_inactive")
+        self.fake_bin("scxctl", "exit 1\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.apply_quietly(
+                "gaming",
+                no_packages=True,
+                no_services=True,
+                no_scheduler=False,
+            )
+        active = self.active()
+        self.assertTrue(active["scheduler_attempted"])
+        self.assertIsNone(active["scheduler"])
+        self.assertEqual(self.matrix()["scheduler"]["state"], "failed")
+
+    def test_verification_failure_rolls_back_profile_switch(self):
+        self.write_kernel_config()
+        self.apply_quietly(
+            "gaming",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        active_before = self.active()
+        config_before = self.read_file("etc/sysctl.d/90-mulios-profile.conf")
+        with (
+            mock.patch.object(
+                self.engine,
+                "_verify_runtime",
+                return_value={
+                    "vm.swappiness": {
+                        "expected": "10",
+                        "observed": "9000",
+                        "verified": False,
+                        "reason": "read-back mismatch",
+                    }
+                },
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(
+                profile.ProfileError, "read-back verification failed"
+            ),
+        ):
+            self.engine.apply(
+                "casual",
+                no_packages=True,
+                no_services=True,
+                no_scheduler=True,
+            )
+        self.assertEqual(self.active(), active_before)
+        self.assertEqual(
+            self.read_file("etc/sysctl.d/90-mulios-profile.conf"), config_before
+        )
+        self.assertEqual(self.runtime_value("vm.swappiness"), "10")
+        self.assertEqual(self.runtime_value("cpu.epp"), "performance")
+        self.assertFalse(self.engine.transaction_file.exists())
+
+    def test_interrupted_apply_recovers_on_next_engine_start(self):
+        self.write_kernel_config()
+        self.apply_quietly(
+            "gaming",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        active_before = self.read_file("etc/mulios-profile/active.json")
+        config_before = self.read_file("etc/sysctl.d/90-mulios-profile.conf")
+        with (
+            mock.patch.object(
+                self.engine, "_apply_services", side_effect=KeyboardInterrupt
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.engine.apply(
+                "casual",
+                no_packages=True,
+                no_services=False,
+                no_scheduler=True,
+            )
+        self.assertTrue(self.engine.transaction_file.exists())
+        self.assertEqual(self.engine.recovery_status()["needed"], True)
+        fresh = self.make_engine()
+        status = fresh.status_data()
+        self.assertTrue(status["recovery"]["needed"])
+        self.assertTrue(fresh.transaction_file.exists())
+        result = fresh.recover_pending()
+        self.assertEqual(result["action"], "rolled_back")
+        self.assertFalse(fresh.transaction_file.exists())
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/active.json"), active_before
+        )
+        self.assertEqual(
+            self.read_file("etc/sysctl.d/90-mulios-profile.conf"), config_before
+        )
+        self.assertEqual(fresh.load_active()["profile"], "gaming")
+        self.assertEqual(fresh.read_key("vm.swappiness"), "10")
+        self.assertEqual(fresh.read_key("cpu.epp"), "performance")
+        self.assertFalse(fresh.recover_pending()["needed"])
+
+    def test_committed_journal_is_finalized_not_rolled_back(self):
+        self.write_kernel_config()
+        self.apply_quietly(
+            "gaming",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        snapshot = self.engine._snapshot_files(self.engine._state_snapshot_paths())
+        self.engine._start_journal("apply", "casual", snapshot)
+        self.write_file("etc/sysctl.d/90-mulios-profile.conf", "sentinel\n")
+        digest = hashlib.sha256(self.engine.active_file.read_bytes()).hexdigest()
+        self.engine._update_journal(post_active_sha256=digest)
+        result = self.engine.recover_pending()
+        self.assertEqual(result["action"], "finalized")
+        self.assertEqual(
+            self.read_file("etc/sysctl.d/90-mulios-profile.conf"), "sentinel\n"
+        )
+        self.assertFalse(self.engine.transaction_file.exists())
+
+    def test_unsafe_journal_path_is_rejected_without_changes(self):
+        self.write_file("etc/passwd", "sentinel-passwd\n")
+        journal = {
+            "schema_version": 1,
+            "operation": "apply",
+            "profile": "gaming",
+            "started_at": "2026-01-01T00:00:00Z",
+            "files": [{"path": "/etc/passwd", "content": None}],
+            "runtime": {},
+            "previous_scheduler": None,
+            "scheduler_attempted": False,
+            "post_active_sha256": None,
+        }
+        self.write_file("etc/mulios-profile/transaction.json", json.dumps(journal))
+        status = self.engine.recovery_status()
+        self.assertTrue(status["needed"])
+        self.assertFalse(status["valid"])
+        self.assertIn("unsafe path", status["error"])
+        with self.assertRaisesRegex(profile.ProfileError, "unsafe path"):
+            self.engine.recover_pending()
+        self.assertEqual(self.read_file("etc/passwd"), "sentinel-passwd\n")
+        self.assertTrue(self.engine.transaction_file.exists())
+
+    def test_journal_rejects_unsafe_sysfs_runtime_path(self):
+        journal = {
+            "schema_version": 1,
+            "operation": "apply",
+            "profile": "gaming",
+            "started_at": "2026-01-01T00:00:00Z",
+            "files": [],
+            "runtime": {
+                "cpu.epp": {
+                    "/sys/devices/system/cpu/cpu0/cpufreq/../../../../etc/passwd": "x"
+                }
+            },
+            "previous_scheduler": None,
+            "scheduler_attempted": False,
+            "post_active_sha256": None,
+        }
+        self.write_file("etc/mulios-profile/transaction.json", json.dumps(journal))
+        with self.assertRaises(profile.ProfileError):
+            self.engine.recover_pending()
+
+    def test_failed_rollback_keeps_journal_for_manual_recovery(self):
+        self.write_kernel_config()
+        self.apply_quietly(
+            "gaming",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        with (
+            mock.patch.object(
+                self.engine, "_apply_services", side_effect=RuntimeError("boom")
+            ),
+            mock.patch.object(
+                self.engine,
+                "_restore_runtime_snapshot",
+                side_effect=profile.ProfileError("rollback broken"),
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(
+                profile.ProfileError, "cannot roll back failed apply"
+            ),
+        ):
+            self.engine.apply(
+                "casual",
+                no_packages=True,
+                no_services=False,
+                no_scheduler=True,
+            )
+        self.assertTrue(self.engine.transaction_file.exists())
+        fresh = self.make_engine()
+        result = fresh.recover_pending()
+        self.assertEqual(result["action"], "rolled_back")
+        self.assertEqual(fresh.load_active()["profile"], "gaming")
+        self.assertEqual(fresh.read_key("vm.swappiness"), "10")
+        self.assertFalse(fresh.transaction_file.exists())
+
+    def test_interrupted_reset_recovers_previous_applied_profile(self):
+        self.write_kernel_config()
+        self.fake_bin("systemctl", "exit 0\n")
+        self.apply_quietly(
+            "code",
+            no_packages=True,
+            no_services=True,
+            no_scheduler=True,
+        )
+        active_before = self.read_file("etc/mulios-profile/active.json")
+        config_before = self.read_file("etc/sysctl.d/90-mulios-profile.conf")
+        with (
+            mock.patch.object(
+                self.engine, "_apply_services", side_effect=KeyboardInterrupt
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.engine.reset(no_services=False, no_scheduler=True)
+        self.assertTrue(self.engine.transaction_file.exists())
+        fresh = self.make_engine()
+        result = fresh.recover_pending()
+        self.assertEqual(result["action"], "rolled_back")
+        self.assertEqual(
+            self.read_file("etc/mulios-profile/active.json"), active_before
+        )
+        self.assertEqual(
+            self.read_file("etc/sysctl.d/90-mulios-profile.conf"), config_before
+        )
+        self.assertEqual(fresh.load_active()["profile"], "code")
+        expected_applied = json.loads(active_before)["applied"]
+        for key, value in expected_applied.items():
+            self.assertEqual(fresh.read_key(key), value)
+
+    def test_preview_shows_objective_and_unverified_outcomes(self):
+        self.write_kernel_config()
+        data = self.engine.preview("gaming")
+        text = self.engine.preview_text(data)
+        self.assertIn("Objective:", text)
+        self.assertIn("Priorities:", text)
+        self.assertIn("Constraints:", text)
+        self.assertIn("unverified", text)
+        self.assertIn("Scheduler capability:", text)
+
+    def test_status_and_preview_keep_settings_app_json_fields(self):
+        status = self.engine.status_data()
+        for field in (
+            "schema_version",
+            "generated_at",
+            "active_profile",
+            "kernel_release",
+            "scheduler",
+            "pending",
+            "pending_actions",
+            "active_source",
+            "groups",
+            "unavailable_keys",
+            "conflicts",
+        ):
+            self.assertIn(field, status)
+        for field in ("active", "profile", "scxctl_available"):
+            self.assertIn(field, status["scheduler"])
+        preview = self.engine.preview("gaming", groups=["streaming"])
+        self.assertEqual(preview["groups"], ["streaming"])
+        for field in (
+            "profile",
+            "name",
+            "description",
+            "settings",
+            "packages",
+            "groups",
+            "services",
+            "scheduler",
+            "warnings",
+        ):
+            self.assertIn(field, preview)
+        for field in ("repo", "aur", "optional_groups"):
+            self.assertIn(field, preview["packages"])
+        for field in ("enable", "disable"):
+            self.assertIn(field, preview["services"])
+        for field in ("profile", "command"):
+            self.assertIn(field, preview["scheduler"])
+
+    def test_preview_text_lists_profile_metadata_from_describe(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = profile.main(["describe", "gaming", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(output.getvalue())
+        self.assertTrue(data["objective"])
+        self.assertTrue(data["priorities"])
+        self.assertTrue(data["constraints"])
+        self.assertTrue(data["expected_outcomes"])
+        with self.assertRaises(SystemExit):
+            profile.main(["describe", "gaming", "--bogus"])
 
 
 if __name__ == "__main__":

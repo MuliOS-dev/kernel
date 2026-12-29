@@ -58,9 +58,9 @@ def validate(
     if not isinstance(schema, dict):
         return [f"profile schema {schema_path} is not a JSON object"]
     target_kernel = schema.get("target_kernel")
-    if target_kernel != "7.2.3-MULIOS":
+    if target_kernel != "7.3.10-MULIOS":
         errors.append(
-            f"schema target_kernel must be 7.2.3-MULIOS (got {target_kernel!r})"
+            f"schema target_kernel must be 7.3.10-MULIOS (got {target_kernel!r})"
         )
 
     try:
@@ -79,6 +79,11 @@ def validate(
         "CONFIG_MULIOS_UNIVERSAL",
         "CONFIG_SECURITY",
         "CONFIG_SECURITY_MSHIELD",
+        "CONFIG_SCHED_CLASS_EXT",
+        "CONFIG_DEBUG_INFO_BTF",
+        "CONFIG_PSI",
+        "CONFIG_BPF_SYSCALL",
+        "CONFIG_CGROUPS",
     )
     for symbol in required_enabled:
         if values.get(symbol) != "y":

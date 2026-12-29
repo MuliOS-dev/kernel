@@ -18,6 +18,7 @@ SKIP_DIRS = {
     "build",
     "evidence",
     "linux-7.2.3",
+    "linux-7.3.10",
     "node_modules",
     "output",
     "pkg",
