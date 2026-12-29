@@ -1,8 +1,8 @@
 # Maintainer: MuliOS Developers
 
 pkgbase=linux-mulios
-pkgver=7.2.3.arch1
-pkgrel=9
+pkgver=7.3.10.arch1
+pkgrel=1
 pkgdesc='MuliOS universal Linux'
 url='https://github.com/MuliOS-dev/kernel'
 arch=(
@@ -53,17 +53,17 @@ validpgpkeys=(
   647F28654894E3BD457199BE38DBBDC86092693E  # Greg Kroah-Hartman
   83BC8889351B5DEBBB68416EB8AC08600F108CDF  # Jan Alexander Steffens (heftig)
 )
-b2sums=('a1d10f1b4422f55c9c87fec0d319fd3dfaf8992f40f9c3d6da1d74e6e78ef220c24cdcd5b689070fb4a287070d1cb3659dc9ea79e5500027854f32c1326c67f7'
+b2sums=('85a6e43a858680c26554ec38459a12e7d87baa6c0c2a8e91e3ea596ec0b5f763ef54812702cb25b5f46284c5060f5e3c927068c974d8fdf0c2ccac9b55033b68'
         'SKIP'
-        'ee03773babee5126fb061bd7c9fb3b402c6bc96d49bce0a91a8b7a37f544b89ed38b2f4f71543dea355c965a80dfc264e9c6625da7ee5e3e7ada91441f4cf52c'
+        'a3380946d2ac58f5c272a4599522505c74bdf5c0e5040bd485bf4d0affe111a5d31ff9dc19e35b7becda12e6b680e37b8d5f49b1642b358de8749c1c89b38aae'
         'SKIP'
 )
-b2sums_x86_64=('3cd6981b3280725fb85a4dbc61bff949347f3b49edd0b2d193e824c3ad8fd94eeff09e3f9ad9004419ad3d7bd7a38dc74a8234e563f0e4ee0240040ee1b9845c')
+b2sums_x86_64=('7965b808273751758f4a89c0a370e144d21111da829ebb8ea1c1a5041a59ce566bede6b1ac45535d826e1c71c4d1cbef94626d6d82235cb372507ad64467dc01')
 
 # https://www.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc
-sha256sums=('8ba259e8e7b13ec6ef0941c8a39ad90b24bd4a4d6c0010ba6bafb794550ecd03'
+sha256sums=('42d0e97a7573f377b98f372b69a71c4e7551c9694937917134f076d4961030a1'
             'SKIP'
-            '8c917e7ba5cbd93491f18d11d6adbdcb1ea64fd6f8b47a0fce5d04a0ac9aa4f6'
+            '5ef4ab6dbfb48dcf58a43f61c560d94b2c6ad3358aa200bcadd90f9388141305'
             'SKIP'
 )
 
@@ -351,18 +351,29 @@ _package-profiles() {
   pkgdesc="Runtime workload profiles for the MuliOS universal kernel"
   depends=(python systemd)
   install -Dm755 "$startdir/mulios-profile.py" "$pkgdir/usr/bin/mulios-profile"
+  install -Dm755 "$startdir/mulios-benchmark.py" "$pkgdir/usr/bin/mulios-benchmark"
+  install -Dm644 "$startdir/profile-schema.json" \
+    "$pkgdir/usr/share/mulios-profile/profile-schema.json"
   install -Dm644 "$startdir/systemd/mulios-profile.service" \
     "$pkgdir/usr/lib/systemd/system/mulios-profile.service"
+  install -Dm644 "$startdir/gamemode/gamemode.ini" \
+    "$pkgdir/usr/share/gamemode/gamemode.ini"
+  install -Dm755 "$startdir/gamemode/mulios-gamemode-hook" \
+    "$pkgdir/usr/lib/mulios/gamemode-hook"
 
   # Ship one universal build recipe for the optional Settings rebuild workflow.
   local builder="$pkgdir/usr/share/mulios-kernel-builder"
-  install -d "$builder/vendor/mshield" "$builder/systemd"
+  install -d "$builder/vendor/mshield" "$builder/systemd" "$builder/gamemode"
   install -m644 "$startdir/PKGBUILD" "$builder/PKGBUILD"
   install -m644 "$startdir/Kconfig.mulios" "$builder/Kconfig.mulios"
   install -m644 "$startdir/config.x86_64" "$builder/config.x86_64"
   install -m644 "$startdir/mulios-kernel.py" "$builder/mulios-kernel.py"
   install -m644 "$startdir/mulios-profile.py" "$builder/mulios-profile.py"
+  install -m644 "$startdir/mulios-benchmark.py" "$builder/mulios-benchmark.py"
+  install -m644 "$startdir/profile-schema.json" "$builder/profile-schema.json"
   install -m644 "$startdir/systemd/mulios-profile.service" "$builder/systemd/mulios-profile.service"
+  install -m644 "$startdir/gamemode/gamemode.ini" "$builder/gamemode/gamemode.ini"
+  install -m755 "$startdir/gamemode/mulios-gamemode-hook" "$builder/gamemode/mulios-gamemode-hook"
   cp -a "$startdir/vendor/mshield/." "$builder/vendor/mshield/"
 }
 

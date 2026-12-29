@@ -1,0 +1,466 @@
+{
+  "schema_version": 1,
+  "state_schema_version": 1,
+  "target_kernel": "7.3.10-MULIOS",
+  "schedulers": {
+    "scx_lavd": {
+      "scxctl_name": "lavd",
+      "mode": "gaming",
+      "description": "Latency-criticality aware virtual deadline sched_ext scheduler intended for gaming and handheld latency."
+    },
+    "scx_bpfland": {
+      "scxctl_name": "bpfland",
+      "mode": "auto",
+      "description": "Interactive desktop sched_ext scheduler intended to keep the desktop responsive under background load."
+    }
+  },
+  "gamemode": {
+    "start_scheduler": "scx_lavd"
+  },
+  "keys": {
+    "vm.swappiness": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 200,
+      "unit": "percent",
+      "default": "60",
+      "description": "Swap aggressiveness. Higher values prefer moving anonymous pages to swap.",
+      "rationale": "Low values keep hot anonymous memory in RAM for games and AI jobs; balanced values suit general desktop use.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_MMU"}
+      ]
+    },
+    "vm.dirty_background_ratio": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 100,
+      "unit": "percent",
+      "default": "10",
+      "description": "Percentage of system memory at which background writeback starts.",
+      "rationale": "Lower thresholds start writeback earlier and reduce interactive stalls under heavy writes.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_BLOCK"}
+      ]
+    },
+    "vm.dirty_ratio": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 100,
+      "unit": "percent",
+      "default": "20",
+      "description": "Percentage of system memory at which processes are forced to write back dirty data.",
+      "rationale": "Keep this above vm.dirty_background_ratio; lower caps bound worst-case writeback stalls.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_BLOCK"}
+      ]
+    },
+    "vm.vfs_cache_pressure": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 1000,
+      "unit": "percent",
+      "default": "100",
+      "description": "Tendency to reclaim dentry and inode caches instead of page cache.",
+      "rationale": "Lower values keep directory metadata cached on interactive systems; 100 is balanced.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_MMU"}
+      ]
+    },
+    "vm.max_map_count": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 65530,
+      "max": 2147483647,
+      "unit": "maps",
+      "default": "65530",
+      "description": "Maximum number of memory map areas a process may create.",
+      "rationale": "Games, containers, and AI runtimes map many shared libraries and buffers; 1048576 is a common compatibility value.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_MMU"}
+      ]
+    },
+    "vm.compaction_proactiveness": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 100,
+      "unit": "percent",
+      "default": "20",
+      "description": "How aggressively the kernel proactively compacts memory to create high-order free pages.",
+      "rationale": "0 disables proactive compaction to avoid background CPU work during latency-sensitive workloads.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_COMPACTION"}
+      ]
+    },
+    "net.core.busy_poll": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 1000000,
+      "unit": "microseconds",
+      "default": "0",
+      "description": "Time in microseconds a socket may busy-poll for network packets.",
+      "rationale": "A small non-zero value can reduce network latency for low-latency gaming or streaming; 0 keeps default behavior.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_NET_RX_BUSY_POLL"}
+      ]
+    },
+    "kernel.dmesg_restrict": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "unit": "boolean",
+      "default": "0",
+      "description": "Restrict access to the kernel log buffer to privileged users.",
+      "rationale": "Reduces kernel address and hardware information leaks to unprivileged processes.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_PRINTK"}
+      ]
+    },
+    "kernel.kptr_restrict": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 2,
+      "unit": "level",
+      "default": "0",
+      "description": "Hide kernel pointers printed in logs and procfs interfaces.",
+      "rationale": "Level 2 hides kernel pointers even from privileged contexts without CAP_SYSLOG.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_KALLSYMS"}
+      ]
+    },
+    "kernel.perf_event_paranoid": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": -1,
+      "max": 4,
+      "unit": "level",
+      "default": "2",
+      "description": "Controls unprivileged access to performance monitoring events.",
+      "rationale": "Level 3 disallows unprivileged performance events that can leak cross-process timing information.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_PERF_EVENTS"}
+      ]
+    },
+    "kernel.yama.ptrace_scope": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 3,
+      "unit": "level",
+      "default": "0",
+      "description": "Yama ptrace scope. Level 1 restricts ptrace to descendants unless a process opts in.",
+      "rationale": "Restricts cross-process inspection while leaving same-user debugging and crash reporters usable through Yama exceptions.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_SECURITY_YAMA"}
+      ]
+    },
+    "kernel.split_lock_mitigate": {
+      "kind": "sysctl",
+      "owner": "mulios-profile",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "unit": "boolean",
+      "default": "1",
+      "description": "x86 split-lock detection and mitigation policy. 0 disables the performance penalty for split locks.",
+      "rationale": "Kept at the safe default 1 in presets. Available only to custom profiles because 0 can hide unstable or slow legacy code.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_X86_BUS_LOCK_DETECT"}
+      ]
+    },
+    "cpu.epp": {
+      "kind": "sysfs",
+      "owner": "mulios-profile",
+      "type": "enum",
+      "values": ["default", "performance", "balance_performance", "balance_power", "power"],
+      "default": "default",
+      "unit": "policy",
+      "path": "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference",
+      "available_path": "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_available_preferences",
+      "description": "CPU energy-performance preference exposed through cpufreq sysfs.",
+      "rationale": "Performance favors responsiveness for gaming and compute; balance_power favors battery life on laptops.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_CPU_FREQ"},
+        {"kind": "kernel_any", "symbols": ["CONFIG_X86_AMD_PSTATE", "CONFIG_X86_INTEL_PSTATE"]}
+      ]
+    },
+    "pcie.aspm": {
+      "kind": "sysfs",
+      "owner": "mulios-profile",
+      "type": "enum",
+      "values": ["default", "performance", "powersave"],
+      "default": "default",
+      "unit": "policy",
+      "path": "/sys/module/pcie_aspm/parameters/policy",
+      "description": "PCIe Active State Power Management policy.",
+      "rationale": "Performance disables ASPM link power saving for lower latency; powersave favors power saving on laptops.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_PCIEASPM"}
+      ]
+    },
+    "zswap.enabled": {
+      "kind": "sysfs",
+      "owner": "mulios-profile",
+      "type": "enum",
+      "values": ["Y", "N"],
+      "default": "Y",
+      "unit": "boolean",
+      "path": "/sys/module/zswap/parameters/enabled",
+      "description": "Enable or disable the zswap compressed swap cache at runtime.",
+      "rationale": "Zswap is enabled in the MuliOS kernel config. Presets keep the default; custom profiles can change it.",
+      "safe_runtime": true,
+      "requires": [
+        {"kind": "kernel", "symbol": "CONFIG_ZSWAP"}
+      ]
+    }
+  },
+  "profiles": {
+    "gaming": {
+      "name": "Gaming",
+      "description": "Favors lower swap pressure, faster writeback, low-latency networking, and CPU/PCIe performance for interactive, latency-sensitive workloads.",
+      "objective": "Keep frame times consistent and input latency low during interactive gaming without forcing clocks that cause thermal throttling.",
+      "priorities": ["frame-time consistency", "input responsiveness", "low background interference"],
+      "constraints": [
+        "Do not isolate CPU cores automatically",
+        "Do not pin interrupts without measurement",
+        "Do not force maximum clocks when thermal throttling is detected",
+        "Every change must be reversible"
+      ],
+      "expected_outcomes": [
+        {"metric": "frame_time_variance", "direction": "lower", "status": "unverified"},
+        {"metric": "wakeup_latency", "direction": "lower", "status": "unverified"},
+        {"metric": "cpu_throughput", "direction": "higher", "status": "unverified"}
+      ],
+      "settings": {
+        "vm.swappiness": "10",
+        "vm.dirty_background_ratio": "5",
+        "vm.dirty_ratio": "15",
+        "vm.vfs_cache_pressure": "50",
+        "vm.max_map_count": "1048576",
+        "vm.compaction_proactiveness": "0",
+        "net.core.busy_poll": "50",
+        "cpu.epp": "performance",
+        "pcie.aspm": "performance"
+      },
+      "packages": ["steam", "gamemode", "mangohud", "lutris", "wine", "vulkan-tools"],
+      "aur_packages": ["protonup-qt"],
+      "services": [],
+      "optional_groups": {
+        "streaming": ["obs-studio"],
+        "32bit": ["lib32-gamemode", "lib32-mangohud"],
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_lavd"
+    },
+    "code": {
+      "name": "Code",
+      "description": "Balances memory reclaim and writeback for development tools, builds, containers, and virtual machines.",
+      "objective": "Increase parallel compilation throughput while keeping interactive desktop responsiveness.",
+      "priorities": ["compilation throughput", "interactive responsiveness", "memory headroom", "storage throughput"],
+      "constraints": [
+        "Do not sacrifice desktop responsiveness for marginal compilation gains",
+        "Do not apply I/O scheduler changes without device benchmarks",
+        "Every change must be reversible"
+      ],
+      "expected_outcomes": [
+        {"metric": "compile_time", "direction": "lower", "status": "unverified"},
+        {"metric": "cpu_throughput", "direction": "higher", "status": "unverified"},
+        {"metric": "wakeup_latency", "direction": "lower", "status": "unverified"}
+      ],
+      "settings": {
+        "vm.swappiness": "30",
+        "vm.dirty_background_ratio": "10",
+        "vm.dirty_ratio": "20",
+        "vm.vfs_cache_pressure": "100",
+        "vm.max_map_count": "1048576",
+        "cpu.epp": "balance_performance"
+      },
+      "packages": ["base-devel", "git", "docker"],
+      "aur_packages": [],
+      "services": ["docker.service"],
+      "optional_groups": {
+        "containers": ["podman", "buildah"],
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_bpfland"
+    },
+    "ai": {
+      "name": "AI",
+      "description": "Keeps swap pressure low, raises map limits for large runtimes, and favors CPU and PCIe performance for compute workloads.",
+      "objective": "Maximize sustained compute throughput and keep memory available for large models and datasets.",
+      "priorities": ["compute throughput", "GPU utilization", "memory availability", "storage throughput"],
+      "constraints": [
+        "Do not assume every AI workload is GPU-bound",
+        "Do not change GPU controls without driver support",
+        "Do not override thermal or power limits",
+        "Every change must be reversible"
+      ],
+      "expected_outcomes": [
+        {"metric": "gpu_throughput", "direction": "higher", "status": "unverified"},
+        {"metric": "cpu_throughput", "direction": "higher", "status": "unverified"},
+        {"metric": "memory_pressure", "direction": "lower", "status": "unverified"}
+      ],
+      "settings": {
+        "vm.swappiness": "10",
+        "vm.dirty_background_ratio": "5",
+        "vm.dirty_ratio": "15",
+        "vm.vfs_cache_pressure": "100",
+        "vm.max_map_count": "1048576",
+        "cpu.epp": "performance",
+        "pcie.aspm": "performance"
+      },
+      "packages": ["python", "python-pip", "python-virtualenv", "python-numpy"],
+      "aur_packages": [],
+      "services": [],
+      "optional_groups": {
+        "amd": ["rocm-hip-sdk", "rocm-opencl-runtime"],
+        "nvidia": ["cuda", "cudnn"],
+        "jupyter": ["jupyterlab", "ipython"],
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_bpfland"
+    },
+    "study": {
+      "name": "Study",
+      "description": "Uses balanced memory reclaim and writeback with power-oriented CPU and PCIe policies for browsing, documents, and laptop use.",
+      "objective": "Keep study and browsing responsive with lower background resource use and power draw.",
+      "priorities": ["energy efficiency", "interactive responsiveness", "low idle CPU", "memory pressure"],
+      "constraints": [
+        "Do not force performance clocks on battery or thermally constrained hardware",
+        "Do not disable services without dependency and reversibility review",
+        "Every change must be reversible"
+      ],
+      "expected_outcomes": [
+        {"metric": "energy_per_watt", "direction": "higher", "status": "unverified"},
+        {"metric": "idle_cpu", "direction": "lower", "status": "unverified"},
+        {"metric": "wakeup_latency", "direction": "maintain", "status": "unverified"}
+      ],
+      "settings": {
+        "vm.swappiness": "60",
+        "vm.dirty_background_ratio": "10",
+        "vm.dirty_ratio": "20",
+        "vm.vfs_cache_pressure": "100",
+        "cpu.epp": "balance_power",
+        "pcie.aspm": "powersave"
+      },
+      "packages": ["libreoffice-fresh", "zotero"],
+      "aur_packages": [],
+      "services": [],
+      "optional_groups": {
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_bpfland"
+    },
+    "privacy": {
+      "name": "Privacy",
+      "description": "Restricts kernel log, address, performance-counter, and cross-process inspection access, and selects firewall and DNS proxy packages where supported.",
+      "objective": "Reduce unnecessary kernel information exposure and background network services while keeping updates, security, and essential networking working.",
+      "priorities": ["kernel information restriction", "minimal network exposure", "explicit user control", "updates and security"],
+      "constraints": [
+        "Do not break system updates or security mechanisms",
+        "Do not disable essential networking",
+        "Do not lower the MShield compiled policy floor",
+        "Every change must be reversible"
+      ],
+      "expected_outcomes": [
+        {"metric": "network_exposure", "direction": "lower", "status": "unverified"},
+        {"metric": "kernel_info_exposure", "direction": "lower", "status": "unverified"}
+      ],
+      "settings": {
+        "vm.swappiness": "60",
+        "kernel.dmesg_restrict": "1",
+        "kernel.kptr_restrict": "2",
+        "kernel.perf_event_paranoid": "3",
+        "kernel.yama.ptrace_scope": "1",
+        "cpu.epp": "balance_power"
+      },
+      "packages": ["firewalld", "dnscrypt-proxy"],
+      "aur_packages": [],
+      "services": ["firewalld.service", "dnscrypt-proxy.service"],
+      "optional_groups": {
+        "tor": ["tor", "torbrowser-launcher"]
+      },
+      "scheduler": null
+    },
+    "casual": {
+      "name": "Casual",
+      "description": "Uses balanced memory reclaim, writeback, and cache pressure for everyday workloads.",
+      "objective": "Use balanced kernel and hardware defaults for responsive everyday use without forcing performance modes.",
+      "priorities": ["balanced responsiveness", "sensible defaults", "low overhead"],
+      "constraints": [
+        "Avoid unnecessary performance forcing",
+        "Do not apply policies that the kernel or hardware does not support",
+        "Every change must be reversible"
+      ],
+      "expected_outcomes": [
+        {"metric": "idle_ram", "direction": "maintain", "status": "unverified"},
+        {"metric": "wakeup_latency", "direction": "maintain", "status": "unverified"}
+      ],
+      "settings": {
+        "vm.swappiness": "60",
+        "vm.dirty_background_ratio": "10",
+        "vm.dirty_ratio": "20",
+        "vm.vfs_cache_pressure": "100",
+        "cpu.epp": "balance_performance"
+      },
+      "packages": [],
+      "aur_packages": [],
+      "services": [],
+      "optional_groups": {
+        "sched_ext": ["scx-scheds", "scx-tools"]
+      },
+      "scheduler": "scx_bpfland"
+    },
+    "custom": {
+      "name": "Custom",
+      "description": "Applies validated runtime values stored in the custom profile.",
+      "objective": "Apply user-defined validated runtime values while preserving safety constraints and rollback.",
+      "priorities": ["user control", "explicit validation", "reversibility"],
+      "constraints": [
+        "Only validated schema keys are allowed",
+        "Profiles never execute arbitrary commands as root",
+        "Every change must be reversible"
+      ],
+      "expected_outcomes": [],
+      "settings": {},
+      "packages": [],
+      "aur_packages": [],
+      "services": [],
+      "optional_groups": {},
+      "scheduler": null,
+      "user_defined": true
+    }
+  }
+}

@@ -5,7 +5,7 @@ Before=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/mulios-profile apply casual --boot
+ExecStart=/usr/bin/mulios-profile apply --boot
 RemainAfterExit=yes
 
 [Install]
